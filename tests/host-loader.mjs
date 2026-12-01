@@ -12,7 +12,7 @@ const sdk = resolve(sdkArg), bundle = resolve(bundleArg), work = resolve(workArg
 const sdkRequire = createRequire(sdk + '/package.json')
 const load = name => import(pathToFileURL(sdkRequire.resolve('@deepseek-ai/' + name)))
 const { boot, loadProfileDirectory, evaluatePluginCompatibility, getDshRuntimeVersion } = await load('dsh-app-boot')
-assert.ok(['0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5'].includes(getDshRuntimeVersion()), '需要支持的 0.2.2 官方 SDK')
+assert.ok(['0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.2.3-alpha.3'].includes(getDshRuntimeVersion()), '需要已验证的官方 DSH SDK')
 mkdirSync(work) // 不覆盖已有验证目录，更不接触日常 profile。
 const directoryLink = process.platform === 'win32' ? 'junction' : 'dir'
 symlinkSync(sdk + '/node_modules', work + '/node_modules', directoryLink)
@@ -35,10 +35,12 @@ assert.equal(evaluatePluginCompatibility(manifest, {}, '0.2.2-rc.1'), undefined)
 assert.equal(evaluatePluginCompatibility(manifest, {}, '0.2.2-rc.3'), undefined)
 assert.equal(evaluatePluginCompatibility(manifest, {}, '0.2.2-rc.4'), undefined)
 assert.equal(evaluatePluginCompatibility(manifest, {}, '0.2.2-rc.5'), undefined)
+assert.equal(evaluatePluginCompatibility(manifest, {}, '0.2.3-alpha.3'), undefined)
 assert.ok(evaluatePluginCompatibility(manifest, {}, '0.2.2-rc.2'), '未经验证的版本仍应受准入限制')
 
+const nativeTools = getDshRuntimeVersion() === '0.2.3-alpha.3' ? 'dsh-tool-registry-native' : 'dsh-tool-executor-native'
 const [Sessions, Projections, Prompt, Tools, Native, Skills, Todo, Scope, Llm] = await Promise.all([
-  'dsh-session', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-tools', 'dsh-tool-executor-native',
+  'dsh-session', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-tools', nativeTools,
   'dsh-skill', 'dsh-tool-todo', 'dsh-scope', 'dsh-llm',
 ].map(load))
 const ctx = await boot('focus-compat', profile + '/cordis.yml', admitted.layers.flatMap(layer => layer.patches), async ctx => {
@@ -79,17 +81,18 @@ try {
   async function call(name, args) {
     const callId = Llm.ToolCallId('focus-' + ++sequence), signal = new AbortController().signal
     session.append('tool/call', { turn: 1, step: sequence, callId, name, arguments: JSON.stringify(args) })
-    const toolSet = await ctx.tools.resolve({ agent, modelSelection: {}, signal })
+    const calls = [{ type: 'tool-call', name, id: callId, arguments: JSON.stringify(args) }]
+    const toolSet = await ctx.tools.resolve?.({ agent, modelSelection: {}, signal })
     try {
       const batch = await ctx.tools.execute({ agent, signal, toolSet,
-        calls: [{ type: 'tool-call', name, id: callId, arguments: JSON.stringify(args) }] })
+        calls })
       const result = batch.results[0].result
       session.append('tool/result', { turn: 1, step: sequence, message: {
         id: 'result-' + sequence, role: 'tool', source: { kind: 'tool', callId },
         toolCallId: callId, content: result.content, isError: result.isError,
       } }, { surfaceOp: 'append' })
       return result
-    } finally { toolSet.dispose() }
+    } finally { toolSet?.dispose() }
   }
   assert.equal((await call('todo_write', { todos: [
     { content: '读取资料', status: 'in_progress' }, { content: '核对结果', status: 'pending' },
