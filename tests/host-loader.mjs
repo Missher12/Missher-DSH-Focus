@@ -1,6 +1,7 @@
 // 隔离验证：node tests/host-loader.mjs <官方 SDK 目录> <安装包.tgz> <新的验证目录>
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
@@ -12,7 +13,11 @@ const sdk = resolve(sdkArg), bundle = resolve(bundleArg), work = resolve(workArg
 const sdkRequire = createRequire(sdk + '/package.json')
 const load = name => import(pathToFileURL(sdkRequire.resolve('@deepseek-ai/' + name)))
 const { boot, loadProfileDirectory, evaluatePluginCompatibility, getDshRuntimeVersion } = await load('dsh-app-boot')
-assert.ok(['0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.2.3-alpha.3'].includes(getDshRuntimeVersion()), '需要已验证的官方 DSH SDK')
+const runtime = getDshRuntimeVersion()
+const supported = [
+  '0.2.1-rc.4', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.2.3-alpha.3', '0.3.0-rc.1',
+]
+assert.ok(supported.includes(runtime), '需要已验证的官方 DSH SDK')
 mkdirSync(work) // 不覆盖已有验证目录，更不接触日常 profile。
 const directoryLink = process.platform === 'win32' ? 'junction' : 'dir'
 symlinkSync(sdk + '/node_modules', work + '/node_modules', directoryLink)
@@ -25,54 +30,79 @@ writeFileSync(profile + '/package.json', JSON.stringify({ name: 'focus-compatibi
   dependencies: { '@missher/dsh-focus': 'file:../package' }, dsh: { profile: { bundles: ['@missher/dsh-focus'] } } }))
 writeFileSync(profile + '/cordis.yml', '[]\n')
 const admitted = loadProfileDirectory('focus-compat', profile, sdk + '/package.json', { userLayer: false })
-const report = { runtime: getDshRuntimeVersion(), version: manifest.version,
+const report = { runtime, version: manifest.version,
+  sha256: createHash('sha256').update(readFileSync(bundle)).digest('hex'),
   skipped: admitted.skippedBundles, layers: admitted.layers.map(layer => layer.packageName) }
 const save = () => { writeFileSync(work + '/result.json', JSON.stringify(report, null, 2) + '\n'); console.log(JSON.stringify(report, null, 2)) }
 save()
 assert.deepEqual(admitted.skippedBundles, [], '安装包被真实宿主准入逻辑跳过')
-assert.equal(evaluatePluginCompatibility(manifest, {}, '0.2.1-rc.4'), undefined)
-assert.equal(evaluatePluginCompatibility(manifest, {}, '0.2.2-rc.1'), undefined)
-assert.equal(evaluatePluginCompatibility(manifest, {}, '0.2.2-rc.3'), undefined)
-assert.equal(evaluatePluginCompatibility(manifest, {}, '0.2.2-rc.4'), undefined)
-assert.equal(evaluatePluginCompatibility(manifest, {}, '0.2.2-rc.5'), undefined)
-assert.equal(evaluatePluginCompatibility(manifest, {}, '0.2.3-alpha.3'), undefined)
-assert.ok(evaluatePluginCompatibility(manifest, {}, '0.2.2-rc.2'), '未经验证的版本仍应受准入限制')
+for (const version of supported) {
+  assert.equal(evaluatePluginCompatibility(manifest, {}, version), undefined, version)
+}
+for (const version of ['0.2.2-rc.2', '0.3.0-rc.2']) {
+  assert.ok(evaluatePluginCompatibility(manifest, {}, version), '未经验证的版本仍应受准入限制')
+}
 
-const nativeTools = getDshRuntimeVersion() === '0.2.3-alpha.3' ? 'dsh-tool-registry-native' : 'dsh-tool-executor-native'
-const [Sessions, Projections, Prompt, Tools, Native, Skills, Todo, Scope, Llm] = await Promise.all([
-  'dsh-session', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-tools', nativeTools,
-  'dsh-skill', 'dsh-tool-todo', 'dsh-scope', 'dsh-llm',
-].map(load))
+const separateStore = runtime === '0.3.0-rc.1'
+const legacy = runtime === '0.2.1-rc.4'
+const registry = separateStore || runtime === '0.2.3-alpha.3'
+const nativeTools = registry ? 'dsh-tool-registry-native' : 'dsh-tool-executor-native'
+const [Sessions, Projections, Prompt, Tools, Native, Skills, Agents, SkillTool, Todo, Scope, Llm] = await Promise.all([
+  'dsh-session', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-tools', legacy ? undefined : nativeTools,
+  'dsh-skill', 'dsh-agent', 'dsh-tool-skill', 'dsh-tool-todo', 'dsh-scope', 'dsh-llm',
+].map(name => name && load(name)))
 const ctx = await boot('focus-compat', profile + '/cordis.yml', admitted.layers.flatMap(layer => layer.patches), async ctx => {
-  await ctx.plugin(Sessions.default)
+  if (separateStore) {
+    const { SessionDataService, ArraySessionData } = await load('dsh-session-data')
+    await ctx.plugin((await load('dsh-session-store')).default)
+    // 0.3 的投影依赖 sessionData，隔离测试只保留本轮内存日志。
+    await ctx.plugin(class TestSessionData extends SessionDataService {
+      async createData(header, options) {
+        const log = Sessions.checkSessionLog(header.id, header, options.seed, options.inheritedEventCount, 'snapshot')
+        return new ArraySessionData(log, this)
+      }
+    })
+  } else await ctx.plugin(Sessions.default)
   await ctx.plugin(Projections.SessionProjectionRegistry)
   await ctx.plugin(Prompt.default)
   await ctx.plugin(Tools.default)
-  await ctx.plugin(Native)
+  if (Native) await ctx.plugin(Native)
   await ctx.plugin(Skills.SkillRegistry)
+  await ctx.plugin(Agents.default)
+  // 原生技能工具只在隔离目录解析技能。
+  ctx.provide('workingDirectory', { host: () => undefined, ensure: async () => work })
+  await ctx.plugin(SkillTool)
   await ctx.plugin(Todo, { allowParallelInProgress: false })
 }, pathToFileURL(profile + '/package.json').href)
 try {
   const entry = [...ctx.loader.entries()].find(entry => entry.options.name === '@missher/dsh-focus')
-  assert.equal(entry?.fiber?.state, 2, 'Cordis 4.1 的 ACTIVE 状态为 2')
+  assert.equal(entry?.fiber?.state, 2, 'Focus 未激活')
   const owner = entry.fiber.uid
   const focusHooks = name => (ctx.events._hooks[name] ?? []).filter(hook => hook.ctx.fiber.uid === owner)
-  const hookNames = ['tools/result', 'session/event']
+  const hookNames = ['tools/post-execute', 'tools/result', 'session/event']
   const projectionKeys = ['missherFocus', 'missherFocusWorkflow']
   for (const name of hookNames) assert.equal(focusHooks(name).length, 1)
-  for (const key of projectionKeys) assert.equal(ctx.sessionProjections.registrations.get(key)?.refs, 1)
   assert.equal((await ctx.skills.list()).filter(skill => skill.name.startsWith('dsh-focus-')).length, 6)
-  const session = ctx.sessions.create(Sessions.SessionId('focus-isolated'))
+  const id = Sessions.SessionId('focus-isolated')
+  const session = separateStore
+    ? ctx.sessions.prepare(await ctx.sessionData.create(id), { mode: 'create' })
+    : ctx.sessions.create(id)
+  if (separateStore) {
+    ctx.effect(() => ctx.sessions.enter(session))
+    ctx.sessions.announce(session)
+  }
+  const registered = key => separateStore
+    ? session.readonlyView().getState(key)?.meta.registered === true
+    : ctx.sessionProjections.stateOf(session, key) !== undefined
+  for (const key of projectionKeys) assert.ok(registered(key), key)
   const agent = { id: session.id, session }
-  agent.ctx = Scope.createScope(ctx, agent).ctx
+  if (!legacy) agent.ctx = Scope.createScope(ctx, agent).ctx
   const assemble = () => ctx.systemPrompt.assemble({ agent, scope: agent })
   const note = async () => (await assemble()).contexts.find(item => item.name === 'missher-focus-progress')?.text ?? ''
-  assert.ok((await assemble()).sections.some(section => section.name === 'missher-focus-guidance' && section.text.includes(manifest.version)))
-  // 只给技能工具做薄适配；正文来自实际注册表，其他服务和执行管线均为官方 SDK。
-  ctx.tools.register({ name: 'skill', description: '读取已注册技能',
-    parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
-    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
-    execute: async args => (await ctx.skills.get(args.name)).content })
+  const guide = (await assemble()).sections.find(section => section.name === 'missher-focus-guidance')?.text
+  assert.ok(guide?.includes(manifest.version))
+  assert.match(guide, /交付前三遍校对。先用最新要求核对成果，再用证据核实结论，最后检查答复是否如实/)
+  report.guide = guide
   ctx.tools.register({ name: 'focus_failure', description: '隔离的失败观察验证',
     parameters: { type: 'object', properties: {} },
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
@@ -80,13 +110,17 @@ try {
   let sequence = 0
   async function call(name, args) {
     const callId = Llm.ToolCallId('focus-' + ++sequence), signal = new AbortController().signal
-    session.append('tool/call', { turn: 1, step: sequence, callId, name, arguments: JSON.stringify(args) })
     const calls = [{ type: 'tool-call', name, id: callId, arguments: JSON.stringify(args) }]
+    if (name === 'todo_write') {
+      const message = Llm.createAssistantMessage({ content: calls, source: { provider: 'test', model: 'fixture' } })
+      session.append('assistant/message', { turn: 1, step: sequence, message, stream: [] }, { surfaceOp: 'append' })
+    }
+    session.append('tool/call', { turn: 1, step: sequence, callId, name, arguments: calls[0].arguments })
     const toolSet = await ctx.tools.resolve?.({ agent, modelSelection: {}, signal })
     try {
-      const batch = await ctx.tools.execute({ agent, signal, toolSet,
-        calls })
-      const result = batch.results[0].result
+      const result = legacy
+        ? await ctx.tools.execute({ name, arguments: args, callId, signal, agent })
+        : (await ctx.tools.execute({ agent, signal, toolSet, calls })).results[0].result
       session.append('tool/result', { turn: 1, step: sequence, message: {
         id: 'result-' + sequence, role: 'tool', source: { kind: 'tool', callId },
         toolCallId: callId, content: result.content, isError: result.isError,
@@ -97,26 +131,65 @@ try {
   assert.equal((await call('todo_write', { todos: [
     { content: '读取资料', status: 'in_progress' }, { content: '核对结果', status: 'pending' },
   ] })).isError, false)
-  assert.match(await note(), /读取资料/)
-  assert.doesNotMatch(await note(), /dsh-focus-execution/)
-  await call('todo_write', { todos: [
+  report.inProgress = await note()
+  assert.match(report.inProgress, /读取资料/)
+  assert.doesNotMatch(report.inProgress, /dsh-focus-execution|核对结果/)
+  assert.equal((await call('todo_write', { todos: [
+    { content: '读取资料', status: 'completed' }, { content: '核对结果', status: 'in_progress' },
+  ] })).isError, false)
+  report.review = await note()
+  assert.match(report.review, /核对结果/)
+  assert.match(report.review, /先按用户要求核对实际成果，再用证据复核结论/)
+  assert.doesNotMatch(report.review, /读取资料|校对答复中的结论/)
+  assert.equal((await call('todo_write', { todos: [
     { content: '读取资料', status: 'completed' }, { content: '核对结果', status: 'completed' },
-  ] })
-  assert.match(await note(), /核对实际成果/)
-  assert.equal((await call('skill', { name: 'dsh-focus-review' })).isError, false)
-  assert.equal(await note(), '')
+  ] })).isError, false)
+  const checkNote = await note()
+  report.finalReview = checkNote
+  assert.doesNotMatch(checkNote, /<dsh-focus-plan>/)
+  assert.match(checkNote, /核对实际成果/)
+  assert.match(checkNote, /校对答复中的结论/)
+  report.skillsInvoked = []
+  for (const suffix of ['planning', 'execution', 'testing', 'review', 'delivery']) {
+    const name = 'dsh-focus-' + suffix
+    const skill = await call('skill', { name })
+    assert.equal(skill.isError, false, skill.error?.message)
+    assert.equal(skill.value.name, name)
+    assert.ok(skill.content[0].text.includes('版本：' + manifest.version))
+    report.skillsInvoked.push(name)
+  }
+  assert.equal(await note(), checkNote)
   assert.equal((await call('focus_failure', {})).isError, true)
-  assert.match(await note(), /dsh-focus-debugging/)
-  await call('skill', { name: 'dsh-focus-debugging' })
-  assert.equal(await note(), '')
+  report.failure = await note()
+  assert.match(report.failure, /dsh-focus-debugging/)
+  assert.equal((await call('focus_failure', {})).isError, true)
+  report.repeatedFailure = await note()
+  assert.match(report.repeatedFailure, /同参数至少两次返回相同失败。换方法/)
+  const skillRead = await call('skill', { name: 'dsh-focus-debugging' })
+  const skillReused = await call('skill', { name: 'dsh-focus-debugging' })
+  assert.equal(skillRead.isError, false, skillRead.error?.message)
+  assert.equal(skillRead.value.name, 'dsh-focus-debugging')
+  report.skillsInvoked.push(skillRead.value.name)
+  assert.match(skillRead.content[0].text, /<skill_instructions>/)
+  assert.match(skillReused.content[0].text, /正文仍可见/)
+  assert.deepEqual(skillReused.value, skillRead.value)
+  const original = session.snapshotEvents().find(event => event.type === 'tool/result'
+    && event.data.message.content[0]?.text === skillRead.content[0].text).seq
+  const memory = Llm.createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '继续定位' }] })
+  session.append('user/message', memory, {
+    surfaceOp: { op: 'replace', startSeq: original, endSeq: original }, sourceEventSeqs: [original],
+  })
+  assert.deepEqual((await call('skill', { name: 'dsh-focus-debugging' })).content, skillRead.content)
+  assert.equal(await note(), checkNote)
   await ctx.loader.update(entry.id, { disabled: true })
   await ctx.loader.await()
   assert.equal((await ctx.skills.list()).filter(skill => skill.name.startsWith('dsh-focus-')).length, 0)
   assert.ok(!(await assemble()).sections.some(section => section.name === 'missher-focus-guidance'))
   assert.ok(!(await assemble()).contexts.some(context => context.name === 'missher-focus-progress'))
   for (const name of hookNames) assert.equal(focusHooks(name).length, 0)
-  for (const key of projectionKeys) assert.equal(ctx.sessionProjections.registrations.get(key)?.refs ?? 0, 0)
+  for (const key of projectionKeys) assert.ok(!registered(key), key)
   Object.assign(report, { loaderActive: true, skills: 6, prompt: true, workflow: true, finalResultHook: true,
-    unload: true, hooksReleased: true, projectionsReleased: true })
+    skillReuse: true, guideChars: guide.length, skillBodyChars: skillRead.content[0].text.length,
+    skillReuseChars: skillReused.content[0].text.length, unload: true, hooksReleased: true, projectionsReleased: true })
   save()
 } finally { await ctx.fiber.dispose() }

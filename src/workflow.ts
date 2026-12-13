@@ -3,9 +3,9 @@ import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 
 const stateSchema = z.object({
   active: z.boolean(), changed: z.boolean(), progressed: z.boolean(), planDone: z.boolean(),
-  reviewRead: z.boolean(), recheck: z.boolean(),
-  // 单个原生清单调用，或该调用完整结果在会话表面中的位置。
-  planSource: z.union([z.string(), z.number().int().nonnegative()]).nullable(),
+  recheck: z.boolean(), userFollowup: z.boolean(),
+  // 最新清单对应的调用编号。是否还可见由当前模型上下文判断。
+  planSource: z.string().nullable(),
   pending: z.array(z.object({ callId: z.string(), name: z.string() })).max(32),
 })
 type WorkflowState = z.infer<typeof stateSchema>
@@ -16,7 +16,7 @@ declare module '@deepseek-ai/dsh-session-projection/types' {
 
 const initial = (): WorkflowState => ({
   active: false, changed: false, progressed: false, planDone: false,
-  reviewRead: false, recheck: false, planSource: null, pending: [],
+  recheck: false, userFollowup: false, planSource: null, pending: [],
 })
 const workflowSkills = new Set([
   'dsh-focus-planning', 'dsh-focus-execution', 'dsh-focus-testing',
@@ -25,11 +25,12 @@ const workflowSkills = new Set([
 
 /** 复用原生日志恢复阶段，只记录工具名称和调用编号，不保存源码或命令。 */
 export const workflowProjection: ProjectionDefinition<'missherFocusWorkflow', WorkflowState> = {
-  key: 'missherFocusWorkflow', stateVersion: 4, stateSchema, init: initial,
+  key: 'missherFocusWorkflow', stateVersion: 6, stateSchema, init: initial,
   apply(state, event) {
-    if (event.type === 'turn/start') return initial()
-    if (String(event.type) === 'compaction/prune' && state.planSource !== null) {
-      return { ...state, planSource: null }
+    if (event.type === 'turn/start') return { ...initial(), planSource: state.planSource }
+    if (event.type === 'user/message' && event.surfaceOp === 'append' && event.data.source.kind === 'user'
+      && state.active && (state.changed || state.progressed) && !state.userFollowup) {
+      return { ...state, userFollowup: true }
     }
     if (event.type === 'todo/write') {
       const { todos } = event.data
@@ -59,28 +60,28 @@ export const workflowProjection: ProjectionDefinition<'missherFocusWorkflow', Wo
     if (!call) return state
     const next = { ...state, pending: state.pending.filter(item => item !== call) }
     if (call.name === 'todo_write') {
-      if (state.planSource === call.callId) next.planSource = event.data.message.isError ? null : event.seq
+      if (state.planSource === call.callId && event.data.message.isError) next.planSource = null
       return next
     }
     // 原生取消与工具失败均以 isError 记录，不能视为已读取或已修改。
     if (event.data.message.isError) return next
-    if (workflowSkills.has(call.name)) {
-      next.active = true
-      if (call.name === 'dsh-focus-review' || call.name === 'dsh-focus-delivery') {
-        next.reviewRead = true
-        next.recheck = false
-      }
-    } else {
-      next.changed = true
-      next.recheck = next.recheck || next.reviewRead || next.planDone
-    }
-    return next
+    if (workflowSkills.has(call.name)) return { ...next, active: true }
+    return { ...next, changed: true, recheck: next.recheck || next.planDone }
   },
 }
 
 export function renderWorkflow(state: WorkflowState | undefined): string {
   if (!state?.active) return ''
-  if (state.recheck) return '再次修改了文件，只复查最新变更影响的部分。'
-  if ((state.changed || state.progressed) && !state.reviewRead) return '交付前核对实际成果和关键证据。'
-  return ''
+  const change = state.userFollowup
+    ? '按最新用户要求推进。若有变更，只重开受影响项。未受影响且已通过的检查直接沿用，跳过重复执行。'
+    : ''
+  let review = ''
+  if (state.recheck) {
+    review = '再次修改了成果，只复查最新变更影响的部分。校对最终答复是否与新结果一致。'
+  } else if (state.planDone) {
+    review = '清单已标完。用有效证据核对实际成果，补齐可解决的缺口，再校对答复中的结论、检查结果和限制。'
+  } else if (state.changed || state.progressed) {
+    review = '先按用户要求核对实际成果，再用证据复核结论。缺证据先查，不符就修，只复验受影响项。'
+  }
+  return [change, review].filter(Boolean).join(' ')
 }

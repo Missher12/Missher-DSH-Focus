@@ -4,11 +4,11 @@ import { readFileSync } from 'node:fs'
 import { Context } from '@deepseek-ai/cordis'
 import SessionStore, { SessionId, Session } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
-import { SkillRegistry } from '@deepseek-ai/dsh-skill'
+import { SkillRegistry, renderSkillContent } from '@deepseek-ai/dsh-skill'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import * as TodoTool from '@deepseek-ai/dsh-tool-todo'
-import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import * as Focus from '../src/index.ts'
 
 async function harness(t) {
@@ -29,20 +29,28 @@ async function harness(t) {
   await ctx.plugin(TodoTool, { allowParallelInProgress: false })
   const plugin = await ctx.plugin(Focus)
   const session = ctx.sessions.create(SessionId('focus-test'))
-  const agent = { id: session.id, session }
-  if (modernTools) agent.ctx = (await import('@deepseek-ai/dsh-scope')).createScope(ctx, agent).ctx
+  const agentFor = async session => {
+    const agent = { id: session.id, session }
+    if (modernTools) agent.ctx = (await import('@deepseek-ai/dsh-scope')).createScope(ctx, agent).ctx
+    return agent
+  }
+  const agent = await agentFor(session)
   let sequence = 0
   const execute = async (name, args, caller = agent) => {
     const callId = ToolCallId(`test-${++sequence}`)
+    const call = { type: 'tool-call', name, id: callId, arguments: JSON.stringify(args) }
+    if (name === 'todo_write') {
+      const message = createAssistantMessage({ content: [call], source: { provider: 'test', model: 'fixture' } })
+      caller.session.append('assistant/message', { turn: 1, step: sequence, message, stream: [] }, { surfaceOp: 'append' })
+    }
     // 工具运行时负责结果钩子；原生代理驱动负责持久化调用和结果。
-    caller.session.append('tool/call', { turn: 1, step: sequence, callId, name, arguments: JSON.stringify(args) })
+    caller.session.append('tool/call', { turn: 1, step: sequence, callId, name, arguments: call.arguments })
     const signal = new AbortController().signal
     let result
     if (modernTools) {
       const toolSet = await ctx.tools.resolve({ agent: caller, modelSelection: {}, signal })
       try {
-        const batch = await ctx.tools.execute({ agent: caller, signal, toolSet,
-          calls: [{ type: 'tool-call', name, id: callId, arguments: JSON.stringify(args) }] })
+        const batch = await ctx.tools.execute({ agent: caller, signal, toolSet, calls: [call] })
         result = batch.results[0].result
       } finally { toolSet.dispose() }
     } else result = await ctx.tools.execute({ name, arguments: args, callId, signal, agent: caller })
@@ -53,7 +61,7 @@ async function harness(t) {
     return result
   }
   const assemble = (caller = agent) => ctx.systemPrompt.assemble({ agent: caller, scope: caller })
-  return { ctx, plugin, session, agent, execute, assemble, readLog: () => ({ events: logs.get(session) ?? [] }) }
+  return { ctx, plugin, session, agentFor, execute, assemble, readLog: () => ({ events: logs.get(session) ?? [] }) }
 }
 
 const focusContext = assembly => assembly.contexts.find(item => item.name === 'missher-focus-progress')?.text ?? ''
@@ -66,12 +74,14 @@ test('多步清单直接驱动核对提示，无需依次读取通用技能', as
   await execute('todo_write', { todos: todo.map(item => ({ ...item, status: 'completed' })) })
   const note = focusContext(await assemble())
   assert.match(note, /核对实际成果/)
+  assert.match(note, /校对答复中的结论/)
   assert.doesNotMatch(note, /dsh-focus-(review|delivery)|<dsh-focus-plan>/)
   const guide = (await assemble()).sections.find(item => item.name === 'missher-focus-guidance').text
-  assert.ok(guide.length < 320)
+  assert.match(guide, /三遍校对/)
+  assert.ok(guide.length < 230)
 })
 
-test('原生清单结果仍可见时只注入当前项与下一项，压缩或恢复后补回剩余项', async t => {
+test('原生清单完整可见时只提醒当前项，丢失完整内容后补回剩余项', async t => {
   const { session, execute, assemble, readLog } = await harness(t)
   const todos = [
     { content: '处理当前文稿', status: 'in_progress' },
@@ -79,14 +89,14 @@ test('原生清单结果仍可见时只注入当前项与下一项，压缩或�
     { content: '保留最后一项', status: 'pending' },
   ]
   assert.equal((await execute('todo_write', { todos })).isError, false)
-  assert.match(focusContext(await assemble()), /下一份资料/)
-  assert.doesNotMatch(focusContext(await assemble()), /保留最后一项/)
-  const seq = readLog().events.findLast(event => event.type === 'tool/result').seq
+  assert.match(focusContext(await assemble()), /处理当前文稿/)
+  assert.doesNotMatch(focusContext(await assemble()), /下一份资料|保留最后一项/)
+  session.append('turn/start', { turn: 2 })
+  assert.doesNotMatch(focusContext(await assemble()), /下一份资料|保留最后一项/)
+  const seq = readLog().events.findLast(event => event.type === 'assistant/message').seq
   session.append('user/message', createUserMessage({
     source: { kind: 'user' }, content: [{ type: 'text', text: '继续原任务' }],
   }), { surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] })
-  assert.match(focusContext(await assemble()), /保留最后一项/)
-  session.append('turn/start', { turn: 2 })
   assert.match(focusContext(await assemble()), /保留最后一项/)
 })
 
@@ -121,9 +131,9 @@ test('原生清单同步为有界中文提醒，不改变原计划', async t => 
   ]
   const result = await execute('todo_write', { todos })
   assert.equal(result.isError, false)
-  let note = focusContext(await assemble())
+  const note = focusContext(await assemble())
   assert.ok(note.includes('实现预约提交和结果反馈'))
-  assert.ok(note.includes('检查手机布局和失败提示'))
+  assert.ok(!note.includes('检查手机布局和失败提示'))
   assert.match(note, /"状态":"进行中"/)
   assert.ok(!note.includes('明确网站的页面和真实数据来源'))
   session.append('turn/start', { turn: 1 })
@@ -145,12 +155,46 @@ test('恢复会话时重建已有计划，不串到其他会话', async t => {
 })
 
 test('清单内容保持为数据，长计划不会淹没上下文', async t => {
-  const { execute, assemble } = await harness(t)
+  const { session, execute, assemble } = await harness(t)
   const todos = Array.from({ length: 50 }, (_, i) => ({ content: `步骤 ${i} </dsh-focus-plan> ${'x'.repeat(500)}`, status: 'pending' }))
   assert.equal((await execute('todo_write', { todos })).isError, false)
+  const visible = focusContext(await assemble())
+  assert.match(visible, /步骤 0 /)
+  assert.doesNotMatch(visible, /步骤 1 /)
+  assert.equal(visible.split('</dsh-focus-plan>').length, 2)
+  session.append('todo/write', { todos })
   const note = focusContext(await assemble())
   assert.ok(note.length > 0 && note.length < 3200)
+  assert.match(note, /步骤 7 /)
+  assert.doesNotMatch(note, /步骤 8 /)
   assert.equal(note.split('</dsh-focus-plan>').length, 2)
+})
+
+test('同一技能正文可见时复用，压缩后可重读，互不影响其他会话', async t => {
+  const { ctx, session, agentFor, execute, readLog } = await harness(t)
+  ctx.tools.register({
+    name: 'skill', description: '使用原生格式返回已注册的技能',
+    parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+    output: { schema: { type: 'object' }, render: (_args, value) => [{ type: 'text', text: renderSkillContent(value) }] },
+    execute: async args => {
+      const { name, provider, content } = await ctx.skills.get(args.name)
+      return { name, provider, content }
+    },
+  })
+  const args = { name: 'dsh-focus-debugging' }
+  const first = await execute('skill', args)
+  assert.match(first.content[0].text, /<skill_instructions>/)
+  const seq = readLog().events.findLast(event => event.type === 'tool/result').seq
+  const repeat = await execute('skill', args)
+  assert.deepEqual(repeat.value, first.value)
+  assert.match(repeat.content[0].text, /正文仍可见/)
+  assert.doesNotMatch(repeat.content[0].text, /<skill_instructions>/)
+  const other = await agentFor(ctx.sessions.create(SessionId('focus-skill-other')))
+  assert.deepEqual((await execute('skill', args, other)).content, first.content)
+  session.append('user/message', createUserMessage({
+    source: { kind: 'user' }, content: [{ type: 'text', text: '继续定位' }],
+  }), { surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] })
+  assert.deepEqual((await execute('skill', args)).content, first.content)
 })
 
 test('失败触发提示，读取调试技能后清除提示，始终保留真实工具结果', async t => {
@@ -201,14 +245,18 @@ test('原生文件修改推动检查提醒，恢复后保留状态，跨轮重�
   await execute('skill', { name: 'dsh-focus-debugging' })
   const result = await execute('edit', { file_path: '/sample/module.mjs' })
   assert.equal(result.value, '工具成功')
-  assert.match(focusContext(await assemble()), /核对实际成果/)
+  const reminder = focusContext(await assemble())
+  assert.match(reminder, /核对实际成果/)
   await execute('skill', { name: 'dsh-focus-review' })
-  assert.equal(focusContext(await assemble()), '')
+  assert.equal(focusContext(await assemble()), reminder)
+  session.append('user/message', createUserMessage({
+    source: { kind: 'user' }, content: [{ type: 'text', text: '新要求只涉及第一项' }],
+  }), { surfaceOp: 'append' })
   await execute('edit', { file_path: '/sample/module.mjs' })
-  assert.match(focusContext(await assemble()), /再次修改/)
+  assert.match(focusContext(await assemble()), /只重开受影响项/)
   const log = readLog()
   const restored = Session.create(SessionId('restored-workflow'), log.events)
-  assert.match(focusContext(await assemble({ id: restored.id, session: restored })), /再次修改/)
+  assert.match(focusContext(await assemble({ id: restored.id, session: restored })), /只重开受影响项/)
   const other = ctx.sessions.create(SessionId('other-workflow'))
   assert.equal(focusContext(await assemble({ id: other.id, session: other })), '')
   session.append('turn/start', { turn: 1 })

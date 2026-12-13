@@ -1,12 +1,12 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import { FailureTracker } from './runtime.ts'
-import { focusProjection, renderPlan } from './plan.ts'
+import { focusProjection, hasVisiblePlan, renderPlan } from './plan.ts'
 import { workflowProjection, renderWorkflow } from './workflow.ts'
-import { bundledSkills, guidance } from './skills.ts'
+import { bundledSkills, guidance, hasVisibleSkillBody } from './skills.ts'
 
 export const name = 'dsh-focus'
 export const inject = ['systemPrompt', 'skills', 'tools', 'sessionProjections']
@@ -39,11 +39,20 @@ export async function apply(ctx: Context): Promise<void> {
       if (!agent) return ''
       const plan = planOf(agent.session) ?? []
       const workflow = workflowOf(agent.session)
-      const detailsVisible = typeof workflow?.planSource === 'number'
-        && agent.session.surface.nodes.includes(workflow.planSource as SessionSeq)
+      const detailsVisible = plan.some(item => item.status !== 'completed')
+        && hasVisiblePlan(agent.session, workflow?.planSource)
       const reminder = failures.reminder(agent.session) || renderWorkflow(workflow)
       return [renderPlan(plan, detailsVisible), reminder].filter(Boolean).join('\n')
     },
+  })
+  ctx.on('tools/post-execute', async (exec, result, next) => {
+    const decision = await next()
+    if (exec.name === 'skill' && exec.agent && exec.parent === undefined && !exec.signal.aborted && !result.isError
+      && decision.kind === 'accept' && !('value' in decision) && !('content' in decision)
+      && hasVisibleSkillBody(exec.agent.session, result)) {
+      return { ...decision, content: [{ type: 'text', text: '技能正文仍可见，直接沿用。' }] }
+    }
+    return decision
   })
   ctx.on('tools/result', (exec, result) => {
     if (!exec.agent) return
