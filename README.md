@@ -31,9 +31,9 @@
 
 ## 安装
 
-正式版 **0.7.2**。支持 DSH **0.2.1-rc.4 / 0.2.2-rc.1 / 0.2.2-rc.3 / 0.2.2-rc.4 / 0.2.2-rc.5 / 0.2.3-alpha.3 / 0.3.0-rc.1**，兼容 Cordis **4.0.5 / 4.1.x / 4.2.0-alpha.2 / 4.2.0**。[下载已发布的安装包](https://github.com/Missher12/Missher-DSH-Focus/releases)
+正式版 **0.7.3**。支持 DSH **0.2.1-rc.4 / 0.2.2-rc.1 / 0.2.2-rc.3 / 0.2.2-rc.4 / 0.2.2-rc.5 / 0.2.3-alpha.3 / 0.3.0-rc.1 / 0.3.0-rc.2**，兼容 Cordis **4.0.5 / 4.1.x / 4.2.0-alpha.2 / 4.2.0**。[下载已发布的安装包](https://github.com/Missher12/Missher-DSH-Focus/releases)
 
-在 DSH「插件 → 添加插件 → 安装第三方插件」中选择 `missher-dsh-focus-0.7.2.tgz` 并启用。Windows 与 macOS 使用同一安装包。使用宿主插件开关即可停用。
+在 DSH「插件 → 添加插件 → 安装第三方插件」中选择 `missher-dsh-focus-0.7.3.tgz` 并启用。Windows 与 macOS 使用同一安装包。使用宿主插件开关即可停用。
 
 不增加自定义侧栏和设置页，进度沿用 DSH 原生清单；不创建第二份任务数据库，不修改其他插件的配置或私人数据。更新继续使用原插件实例。
 
