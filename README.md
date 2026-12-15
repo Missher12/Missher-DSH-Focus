@@ -1,5 +1,9 @@
 # DSH 执行增强
 
+**已支持最新版 DSH（0.3.0-rc.2）**。该版本为 DSH 的[预发布版](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.2)。
+
+在 Intel Mac 的隔离 Web 宿主中，已验证原生清单、三遍校对提示、失败提醒和六项技能调用。测试由脚本驱动，未验证在线模型自主校对和 Windows 真机。
+
 ![Focus · 专注执行（品牌插画）](docs/images/cover-v2.png)
 
 独立的 DeepSeek Harness 插件。面向调研比较、资料整理、文稿、数据处理、文件与应用操作，也保留开发专项能力。按任务自动选择方法，围绕用户目标持续推进，依据实际成果交付。普通说明以中文为主，必要的代码标识和命令保留原文。
