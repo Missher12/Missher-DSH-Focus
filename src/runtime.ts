@@ -4,7 +4,7 @@ interface Attempt { name: string; reason: string; repeated: boolean; acknowledge
 
 const isShellTool = (name: string): boolean => name === 'bash' || name === 'pwsh'
 
-function callKey(name: string, args: unknown): string | undefined {
+export function callKey(name: string, args: unknown): string | undefined {
   try {
     // 原生命令工具的 description 仅用于界面展示，不改变实际操作。
     const inputs = isShellTool(name) && args !== null && typeof args === 'object' && !Array.isArray(args)
@@ -46,24 +46,37 @@ function failureReason(name: string, args: unknown, result: ToolExecutionResult)
   return { reason: JSON.stringify({ exitCode: value.exitCode, stdout: value.stdout, stderr: value.stderr }), masked }
 }
 
+export type Outcome = 'pass' | 'fail' | 'skip'
+
 /** 只观察最终结果，不修改结果或阻止工具执行。 */
 export class FailureTracker {
   private readonly sessions = new WeakMap<object, Map<string, Attempt>>()
 
-  observe(session: object, name: string, args: unknown, result: ToolExecutionResult, aborted = false): void {
-    if (aborted) return
-    const key = callKey(name, args)
-    if (key === undefined) return
-    const failure = failureReason(name, args, result)
+  observe(session: object, name: string, args: unknown, result: ToolExecutionResult, aborted = false): Outcome {
+    if (aborted) return 'skip'
     let attempts = this.sessions.get(session)
-    if (failure === undefined) { attempts?.delete(key); return }
+    let outcome: Outcome = 'pass'
+    if (!isShellTool(name) && !result.isError && !attempts?.size) return 'pass'
+    if (isShellTool(name) && !result.isError) {
+      const v = result.value
+      if (v && typeof v === 'object' && 'kind' in v
+        && (v.kind !== 'foreground' || !('exitCode' in v) || typeof v.exitCode !== 'number'
+          || 'aborted' in v && v.aborted === true)) return 'skip'
+      if (!v || typeof v !== 'object' || !('kind' in v)) outcome = 'skip'
+    }
+    const failure = failureReason(name, args, result)
+    if (!failure && !attempts?.size) return outcome
+    const key = callKey(name, args)
+    if (key === undefined) return failure ? 'fail' : outcome
+    if (failure === undefined) { attempts?.delete(key); return outcome }
     const { reason, masked } = failure
-    if (reason.length > 16_384) return
+    if (reason.length > 16_384) return 'fail'
     if (!attempts) { attempts = new Map(); this.sessions.set(session, attempts) }
     const previous = attempts.get(key)
     attempts.delete(key)
     attempts.set(key, { name, reason, repeated: previous?.reason === reason, acknowledged: false, masked })
     if (attempts.size > 24) attempts.delete(attempts.keys().next().value!)
+    return 'fail'
   }
 
   clear(session: object): void { this.sessions.delete(session) }

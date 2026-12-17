@@ -160,3 +160,12 @@ test('不把工具参数和输出中的敏感内容复制到提醒中', () => {
   assert.ok(!note.includes(secret))
   assert.ok(note.length < 500)
 })
+
+test('后台、取消和未知状态不作为通过凭据，长文件写入仍能标记改动', () => {
+  const tracker = new FailureTracker(), session = {}
+  for (const value of ['ok', {kind:'background'}, {kind:'foreground',aborted:true,exitCode:0}, {kind:'foreground',exitCode:null}]) {
+    assert.equal(tracker.observe(session,'pwsh',{command:'npm test'},{isError:false,value}), 'skip')
+  }
+  assert.equal(tracker.observe(session,'write',{content:'x'.repeat(32000)},succeeded),'pass')
+  assert.equal(tracker.observe(session,'write',{},succeeded,true),'skip')
+})

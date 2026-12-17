@@ -290,3 +290,47 @@ test('不改文件的资料任务完成清单后仍有结果检查提醒，恢�
   session.append('turn/start', { turn: 2 })
   assert.equal(focusContext(await assemble()), '')
 })
+
+test('收尾复核让用户排队消息优先，取消、跨轮和插件通知均不续步', async t => {
+  const { ctx, session, execute, agentFor } = await harness(t)
+  const agent = await agentFor(session)
+  const sent = []
+  agent.inbox = { nextStep: [], nextTurn: [] }
+  agent.steer = msg => sent.push(msg)
+  const signal = new AbortController().signal
+  const stop = (turn = 1, s = signal) => ctx.serial('agent/turn-stopping', { agent, turn, signal: s })
+  const append = (type, data) => session.append(type, data, { surfaceOp: 'append' })
+  const reply = turn => append('assistant/message', {
+    turn, step: 2, stream: [], message: createAssistantMessage({
+      source: { provider: 'test', model: 'fixture' }, content: [{ type: 'text', text: '任务已完成。' }],
+    }),
+  })
+  const args = { todos: [
+    { content: '整理报价', status: 'completed' }, { content: '核准金额', status: 'in_progress' },
+  ] }
+  const user = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '核算报价' }] })
+  session.append('turn/start', { turn: 1 })
+  append('user/message', user)
+  assert.equal((await execute('todo_write', args)).isError, false)
+  reply(1)
+  await stop(2)
+  await stop(1, AbortSignal.abort())
+  for (const queue of [agent.inbox.nextStep, agent.inbox.nextTurn]) {
+    queue.push(user)
+    await stop()
+    queue.pop()
+  }
+  assert.equal(sent.length, 0)
+  await stop()
+  await stop()
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].source.kind, 'missher-focus-review')
+  assert.match(sent[0].content[0].text, /还有 1 项未完成/)
+  session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  session.append('turn/start', { turn: 2 })
+  append('user/message', sent[0])
+  session.append('todo/write', args)
+  reply(2)
+  await stop(2)
+  assert.equal(sent.length, 1)
+})

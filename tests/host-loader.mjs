@@ -15,7 +15,7 @@ const load = name => import(pathToFileURL(sdkRequire.resolve('@deepseek-ai/' + n
 const { boot, loadProfileDirectory, evaluatePluginCompatibility, getDshRuntimeVersion } = await load('dsh-app-boot')
 const runtime = getDshRuntimeVersion()
 const supported = [
-  '0.2.1-rc.4', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.2.3-alpha.3', '0.3.0-rc.1', '0.3.0-rc.2',
+  '0.2.1-rc.4', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.2.3-alpha.3', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3',
 ]
 assert.ok(supported.includes(runtime), '需要已验证的官方 DSH SDK')
 mkdirSync(work) // 不覆盖已有验证目录，更不接触日常 profile。
@@ -23,6 +23,12 @@ const directoryLink = process.platform === 'win32' ? 'junction' : 'dir'
 symlinkSync(sdk + '/node_modules', work + '/node_modules', directoryLink)
 execFileSync('tar', ['-xzf', bundle, '-C', work])
 const manifest = JSON.parse(readFileSync(work + '/package/package.json', 'utf8'))
+// 宿主准入只看 DSH 版本。安装前还需核对 Cordis 等实际依赖是否在声明范围内。
+const { satisfies } = createRequire(sdkRequire.resolve('@deepseek-ai/dsh-app-boot'))('semver')
+for (const [name, range] of Object.entries(manifest.peerDependencies)) {
+  const { version } = JSON.parse(readFileSync(resolve(sdk, 'node_modules', name, 'package.json'), 'utf8'))
+  assert.ok(satisfies(version, range), `${name}@${version} 不符合 ${range}`)
+}
 const profile = work + '/profile'
 mkdirSync(profile + '/node_modules/@missher', { recursive: true })
 symlinkSync(work + '/package', profile + '/node_modules/@missher/dsh-focus', directoryLink)
@@ -39,11 +45,11 @@ assert.deepEqual(admitted.skippedBundles, [], '安装包被真实宿主准入逻
 for (const version of supported) {
   assert.equal(evaluatePluginCompatibility(manifest, {}, version), undefined, version)
 }
-for (const version of ['0.2.2-rc.2', '0.3.0-rc.3']) {
+for (const version of ['0.2.2-rc.2', '0.3.0-rc.4']) {
   assert.ok(evaluatePluginCompatibility(manifest, {}, version), '未经验证的版本仍应受准入限制')
 }
 
-const separateStore = runtime === '0.3.0-rc.1' || runtime === '0.3.0-rc.2'
+const separateStore = runtime.startsWith('0.3.0-rc.')
 const legacy = runtime === '0.2.1-rc.4'
 const registry = separateStore || runtime === '0.2.3-alpha.3'
 const nativeTools = registry ? 'dsh-tool-registry-native' : 'dsh-tool-executor-native'
@@ -79,7 +85,7 @@ try {
   assert.equal(entry?.fiber?.state, 2, 'Focus 未激活')
   const owner = entry.fiber.uid
   const focusHooks = name => (ctx.events._hooks[name] ?? []).filter(hook => hook.ctx.fiber.uid === owner)
-  const hookNames = ['tools/post-execute', 'tools/result', 'session/event']
+  const hookNames = ['tools/post-execute', 'tools/result', 'session/event', 'agent/turn-stopping']
   const projectionKeys = ['missherFocus', 'missherFocusWorkflow']
   for (const name of hookNames) assert.equal(focusHooks(name).length, 1)
   assert.equal((await ctx.skills.list()).filter(skill => skill.name.startsWith('dsh-focus-')).length, 6)
