@@ -15,7 +15,7 @@ const load = name => import(pathToFileURL(sdkRequire.resolve('@deepseek-ai/' + n
 const { boot, loadProfileDirectory, evaluatePluginCompatibility, getDshRuntimeVersion } = await load('dsh-app-boot')
 const runtime = getDshRuntimeVersion()
 const supported = [
-  '0.2.1-rc.4', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.2.3-alpha.3', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3',
+  '0.2.1-rc.4', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.2.3-alpha.3', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4',
 ]
 assert.ok(supported.includes(runtime), '需要已验证的官方 DSH SDK')
 mkdirSync(work) // 不覆盖已有验证目录，更不接触日常 profile。
@@ -45,7 +45,7 @@ assert.deepEqual(admitted.skippedBundles, [], '安装包被真实宿主准入逻
 for (const version of supported) {
   assert.equal(evaluatePluginCompatibility(manifest, {}, version), undefined, version)
 }
-for (const version of ['0.2.2-rc.2', '0.3.0-rc.4']) {
+for (const version of ['0.2.2-rc.2', '0.3.0-rc.5']) {
   assert.ok(evaluatePluginCompatibility(manifest, {}, version), '未经验证的版本仍应受准入限制')
 }
 
