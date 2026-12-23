@@ -15,7 +15,7 @@ export const focusProjection: ProjectionDefinition<'missherFocus', TodoItem[]> =
   apply: (state, event) => event.type === 'todo/write' ? event.data.todos : state,
 }
 
-export function hasVisiblePlan(session: Session, callId: string | null | undefined): boolean {
+export function hasVisiblePlan(session: Session, callId: string | null | undefined, todos: readonly TodoItem[]): boolean {
   if (!callId) return false
   // 原生回执只有计数，完整条目来自与回执配对的模型调用。
   const messages = session.deriveMessages()
@@ -24,7 +24,14 @@ export function hasVisiblePlan(session: Session, callId: string | null | undefin
     const message = messages[index]!
     if (message.role === 'tool' && message.toolCallId === callId && !message.isError) resultVisible = true
     if (resultVisible && message.role === 'assistant') {
-      return message.content.some(block => block.type === 'tool-call' && block.name === 'todo_write' && block.id === callId)
+      const call = message.content.find(block => block.type === 'tool-call' && block.name === 'todo_write' && block.id === callId)
+      if (call?.type !== 'tool-call') return false
+      // 压缩后可能只剩编号或残缺参数，只有与当前投影逐项相符才省略清单。
+      try {
+        const visible: unknown = JSON.parse(call.arguments)?.todos
+        return Array.isArray(visible) && visible.length === todos.length
+          && todos.every((item, i) => visible[i]?.status === item.status && visible[i]?.content === item.content)
+      } catch { return false }
     }
   }
   return false

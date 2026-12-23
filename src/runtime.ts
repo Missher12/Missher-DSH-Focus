@@ -1,6 +1,6 @@
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 
-interface Attempt { name: string; reason: string; repeated: boolean; acknowledged: boolean; masked: boolean }
+interface Attempt { name: string; reason: string; repeated: boolean; acknowledged: boolean; masked: boolean; testFailed: boolean }
 
 const isShellTool = (name: string): boolean => name === 'bash' || name === 'pwsh'
 
@@ -35,15 +35,16 @@ function hasFailedNodeReport(args: unknown, stdout: unknown, stderr: unknown): b
   return failed! > 0 && total === passed! + failed! + cancelled! + skipped! + todo!
 }
 
-function failureReason(name: string, args: unknown, result: ToolExecutionResult): { reason: string; masked: boolean } | undefined {
-  if (result.isError) return { reason: `${result.error.info?.code ?? ''}\n${result.error.message}`, masked: false }
+function failureReason(name: string, args: unknown, result: ToolExecutionResult): { reason: string; masked: boolean; testFailed: boolean } | undefined {
+  if (result.isError) return { reason: `${result.error.info?.code ?? ''}\n${result.error.message}`, masked: false, testFailed: false }
   // 工具传输成功不代表命令成功，需要检查前台命令退出码。
   const value = result.value
   if (!isShellTool(name) || value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
   if (value.kind !== 'foreground' || value.aborted === true || typeof value.exitCode !== 'number') return undefined
-  const masked = value.exitCode === 0 && hasFailedNodeReport(args, value.stdout, value.stderr)
+  const testFailed = hasFailedNodeReport(args, value.stdout, value.stderr)
+  const masked = value.exitCode === 0 && testFailed
   if (value.exitCode === 0 && !masked) return undefined
-  return { reason: JSON.stringify({ exitCode: value.exitCode, stdout: value.stdout, stderr: value.stderr }), masked }
+  return { reason: JSON.stringify({ exitCode: value.exitCode, stdout: value.stdout, stderr: value.stderr }), masked, testFailed }
 }
 
 export type Outcome = 'pass' | 'fail' | 'skip'
@@ -69,12 +70,12 @@ export class FailureTracker {
     const key = callKey(name, args)
     if (key === undefined) return failure ? 'fail' : outcome
     if (failure === undefined) { attempts?.delete(key); return outcome }
-    const { reason, masked } = failure
+    const { reason, masked, testFailed } = failure
     if (reason.length > 16_384) return 'fail'
     if (!attempts) { attempts = new Map(); this.sessions.set(session, attempts) }
     const previous = attempts.get(key)
     attempts.delete(key)
-    attempts.set(key, { name, reason, repeated: previous?.reason === reason, acknowledged: false, masked })
+    attempts.set(key, { name, reason, repeated: previous?.reason === reason, acknowledged: false, masked, testFailed })
     if (attempts.size > 24) attempts.delete(attempts.keys().next().value!)
     return 'fail'
   }
@@ -93,6 +94,10 @@ export class FailureTracker {
     const repeated = pending.filter(item => item.repeated).slice(-3)
     if (!repeated.length) {
       const name = JSON.stringify(pending.at(-1)!.name.slice(0, 80))
+      // 仅对唯一、完整且退出码一致的测试失败简化首次提示。其他失败仍按原路径升级。
+      if (pending.length === 1 && pending[0]!.testFailed && !pending[0]!.masked) {
+        return `${name} 测试未通过。先看失败项与实现，修后复跑原检查。单项修复无需另列清单。`
+      }
       return report + `工具 ${name} 曾失败。先看已有结果，原因不明时按需查定位修复（dsh-focus-debugging）。`
     }
     const names = [...new Set(repeated.map(item => item.name))].map(name => JSON.stringify(name.slice(0, 80))).join('、')

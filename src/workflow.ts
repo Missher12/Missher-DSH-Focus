@@ -73,13 +73,13 @@ export const workflowProjection: ProjectionDefinition<'missherFocusWorkflow', Wo
 export function renderWorkflow(state: WorkflowState | undefined): string {
   if (!state?.active) return ''
   const change = state.userFollowup
-    ? '按最新用户要求推进。若有变更，只重开受影响项。未受影响且已通过的检查直接沿用，跳过重复执行。'
+    ? '按最新用户要求，只重开受影响项。未受影响且已通过的检查直接沿用。'
     : ''
   let review = ''
   if (state.recheck) {
-    review = '再次修改了成果，只复查最新变更影响的部分。校对最终答复是否与新结果一致。'
+    review = '再次修改，只复查最新变更影响的部分并校对答复。'
   } else if (state.planDone) {
-    review = '清单已标完。用有效证据核对实际成果，补齐可解决的缺口，再校对答复中的结论、检查结果和限制。'
+    review = '用证据核对实际成果，补齐可解决的缺口，再校对答复中的结论和限制。'
   } else if (state.changed || state.progressed) {
     review = '先按用户要求核对实际成果，再用证据复核结论。缺证据先查，不符就修，只复验受影响项。'
   }
