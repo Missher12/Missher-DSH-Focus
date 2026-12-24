@@ -143,3 +143,43 @@ export function replayGuard(source:string):Guard|undefined {
     return
   }
 }
+
+// 只在单个函数按入参原样构造对象、写入同一个键并返回时给出结构建议。
+// 只返回字段数量，不把文件里的标识符或任意文本拼入控制提示。
+export function mapFields(source:string):number|undefined {
+  const words=scan(source)
+  if (!words) return
+  let i=0
+  const eat=(s:string)=>{ if(words[i]!==s)return false; i++; return true }
+  const variable=()=>{
+    const v=words[i++]
+    return v && id.test(v) && !/^(?:__proto__|constructor|undefined|Error|Object|this|return|function|const|let|var|new)$/.test(v) ? v : undefined
+  }
+  eat('export')
+  if(!eat('function'))return
+  const fn=variable()
+  if(!fn || !eat('('))return
+  const store=variable()
+  if(!store || !eat(',')) return
+  const key=variable()
+  if(!key) return
+  const fields:string[]=[]
+  while(eat(',')){
+    const field=variable()
+    if(!field || fields.length>=6)return
+    fields.push(field)
+  }
+  if(!fields.length || !eat(')') || !eat('{') || !eat('const'))return
+  const row=variable()
+  if(!row || new Set([fn,store,key,row,...fields]).size!==fields.length+4 || !eat('=') || !eat('{'))return
+  for(const [k,field] of fields.entries()) if((k>0 && !eat(',')) || !eat(field))return
+  if(!eat('}'))return
+  eat(';')
+  if(!eat(store)||!eat('.')||!eat('set')||!eat('(')||!eat(key)||!eat(',')||!eat(row)||!eat(')'))return
+  eat(';')
+  if(!eat('return')||!eat(row))return
+  eat(';')
+  if(!eat('}'))return
+  eat(';')
+  if(i===words.length)return fields.length
+}

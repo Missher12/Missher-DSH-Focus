@@ -80,6 +80,12 @@ export class FailureTracker {
     return 'fail'
   }
 
+  failedTest(session: object, name: string, args: unknown): boolean {
+    const key = callKey(name, args)
+    const entry = key && this.sessions.get(session)?.get(key)
+    return !!entry && entry.testFailed && !entry.masked && !entry.acknowledged && !entry.repeated
+  }
+
   clear(session: object): void { this.sessions.delete(session) }
 
   acknowledge(session: object): void {

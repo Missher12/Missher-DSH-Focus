@@ -1,3 +1,7 @@
+import { Follow } from './follow.ts'
+import { join } from 'node:path'
+import { eligible } from './ordered.ts'
+import { afterFailure, inputPlan, type Inputs } from './inputs.ts'
 import { createHash } from 'node:crypto'
 import type { TodoItem } from '@deepseek-ai/dsh-tool-todo'
 import type { Session } from '@deepseek-ai/dsh-session'
@@ -94,6 +98,14 @@ function jsonReceipt(args: object, value: unknown, verified?: VerifiedBody): {id
 
 /** 仅保留本轮的状态和指纹。读技能可消除诊断提示，不能把验证失败改成成功。 */
 export class TurnReview {
+  follow?: Follow
+  private started = false
+  inputs?: Inputs
+  deferred?: Inputs
+  supplied = false
+  ordered = false
+  replayInsert = false
+  createOnly?: string
   verifyFile?: string
   private direction?: Direction
   private mismatch = ''
@@ -147,6 +159,7 @@ export class TurnReview {
 
   previewUser(text: string): void {
     this.verified = undefined
+    this.follow = undefined
     this.stopped = stopSignal.test(text)
     this.materials = !this.stopped && materialTask(text)
     this.engineering.reset(this.stopped || this.materials || stopRequest.test(text) ? '' : text)
@@ -158,6 +171,20 @@ export class TurnReview {
       && !/详细|展开|列明|逐项说明|逐条说明|不要简|不必简|不需简|无需简|别简|不简|过程|推导/i.test(text)
     this.reads.reset((this.materials || this.engineering.targeted.active) && !/逐字|字节|换行符|原样显示|完整显示|全文输出|原始回执|verbatim|byte.for.byte/i.test(text))
     this.opening = this.materials && (wantsProgress(text.slice(0, 2048)) ? 'plan' : 'sources')
+    this.inputs = this.deferred = undefined
+    this.ordered = false
+    this.replayInsert = false
+    this.supplied = false
+    this.createOnly = undefined
+    if (this.turn === 1 && !this.stopped && !stopRequest.test(text)) {
+      const targeted = this.engineering.targeted.active
+      this.inputs = inputPlan(text, this.direct && this.opening === 'sources', targeted)
+      if (!this.inputs && targeted) this.deferred = afterFailure(text)
+      this.ordered = eligible(text,this.inputs ?? this.deferred,!!this.deferred)
+      this.replayInsert = this.ordered && this.inputs?.route==='edit' && /\bMap\b/.test(text)
+        && /同键同参.{0,12}返回原(?:记录|对象)/.test(text) && /不同.{0,12}抛/.test(text)
+        && !/改签名|改名|重构|改字段|新增字段|修改新键|增删|替换原|指定工具|\b(?:edit|apply_patch)\b/.test(text)
+    }
     this.badReceipts.clear()
   }
 
@@ -166,6 +193,12 @@ export class TurnReview {
     this.claimed = false
     this.quiet = false
     this.previewUser(text)
+    if (!this.started && (this.inputs?.route==='async' || this.inputs?.route==='document')) {
+      this.follow = new Follow(this.inputs)
+    }
+    this.started = true
+    this.createOnly = this.inputs?.create
+    this.inputs = this.deferred = undefined
     this.enabled = !!text.trim() && !this.stopped && !stopRequest.test(text)
     this.multi = false
     this.remaining = 0
@@ -181,12 +214,17 @@ export class TurnReview {
     if (name !== 'todo_write' || outcome !== 'pass') this.verified = undefined
     if (outcome !== 'pass' || !['read','todo_write','skill','present'].includes(name)) this.mismatch = ''
     if (outcome !== 'pass') { this.reads.reset(false); this.verifyFile = undefined }
+    if (this.enabled) this.follow?.observe(name, args, outcome==='pass', value, callId, text, cwd)
     if (this.enabled) this.engineering.targeted.observe(name,args && typeof args==='object'?args:{},value,outcome==='pass',cwd)
     if (!this.enabled || outcome === 'skip' || !args || typeof args !== 'object') return
     if (outcome === 'pass') this.engineering.observe(name, args, cwd,value)
     if (outcome === 'pass' && (name === 'write' || name === 'edit' || name === 'apply_patch')) this.quiet = false
     if (outcome === 'pass' && (!this.materials || name !== 'write')) this.reads.record(name, callId, value, undefined, text)
     if (this.materials && name === 'write' && outcome === 'pass') {
+      if (this.createOnly && cwd && value && typeof value === 'object' && 'operation' in value
+        && value.operation === 'create' && 'path' in value && value.path === join(cwd, this.createOnly)) {
+        this.createOnly = undefined
+      }
       const receipt = jsonReceipt(args, value, verified)
       if (this.direction && this.verifyFile && receipt?.valid && value && typeof value === 'object'
         && 'path' in value && typeof value.path === 'string' && value.path.split(/[\\/]/).at(-1) === this.verifyFile
@@ -238,19 +276,26 @@ export class TurnReview {
   }
 
   assistant(answer: string): void {
+    this.supplied = false
+    this.follow?.assistant()
     this.engineering.assistant()
     this.verified = undefined
     this.opening = false
     this.badReceipts.clear()
     this.quiet = this.multi && this.remaining > 0
+    const gap = this.engineering.targeted.gap && !/缺口|遗漏|漏掉|漏比|有误|仍有|未覆盖|不符/.test(answer)
+    // 只在静态比对已确认有遗漏时，识别简短的“已复查”式收尾。额外说明和受阻仍优先。
+    const reviewed = gap && /(?:^|[。！\n])\s*已(?:经)?(?:复查|复核|核对|检查过|修复|修正)/.test(answer)
+      && !/但|不过|问题|未改|待改|未修|暂不|不全|没改|有误|还[要有]|尚需|只读|建议|可能|尚有/.test(answer)
     this.claimed = !this.requested && answer.length <= 8000 && !qualified.test(answer)
-      && ((this.multi && completion.test(answer)) || (!!this.mismatch && !!answer.trim()
+      && (reviewed || ((this.multi || gap) && completion.test(answer)) || (!!this.mismatch && !!answer.trim()
         && !/冲突|不一致|矛盾|有误|有疑|另有依据|不适用/.test(answer)))
   }
 
   finish(): string {
-    if ((!this.multi && !this.mismatch) || this.interrupted || this.requested || !this.claimed) return ''
-    const reason = [this.remaining ? `清单还有 ${this.remaining} 项未完成` : '', this.note()].filter(Boolean).join('，')
+    const gap = this.engineering.targeted.gap ? '同键分支仍有参数未正确比较，先核对范围，修正后复跑指定测试' : ''
+    if ((!this.multi && !this.mismatch && !gap) || this.interrupted || this.requested || !this.claimed) return ''
+    const reason = [this.remaining ? `清单还有 ${this.remaining} 项未完成` : '', this.note(), gap].filter(Boolean).join('，')
     if (!reason) return ''
     this.requested = true
     return `${reason}。核对刚才的完成结论。仅补当前授权内的缺口，复用有效证据，不要原样重试或重复对外操作。若已覆盖、受阻或用户叫停，如实说明即止。`

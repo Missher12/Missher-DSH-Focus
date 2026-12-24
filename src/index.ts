@@ -1,3 +1,9 @@
+import { isAbsolute, resolve } from 'node:path'
+import { sameWorkspace } from './targeted.ts'
+import { compactFailure, mayCompact } from './assertions.ts'
+import { OrderedCheck } from './ordered.ts'
+import { InputBatch, type Inputs } from './inputs.ts'
+import type { Batch, Step } from './verify.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-agent'
@@ -40,6 +46,8 @@ export function renderProgress(session: Session, plan: ReturnType<typeof focusPr
   const change = workflow?.userFollowup || workflow?.recheck
   const engineering = !issue ? turn?.engineering.note() : ''
   if (!issue && !change) {
+    const follow = !plan.length && turn?.follow?.note(session)
+    if (follow) return follow
     const targeted = turn?.engineering.targeted.note()
     if (targeted && !engineering && !plan.length && !workflow?.active) return targeted
     if (turn?.visibleReadback(session) && (visible || !plan.some(t => t.status !== 'completed'))) {
@@ -63,7 +71,21 @@ export function renderProgress(session: Session, plan: ReturnType<typeof focusPr
   return [summary, stage, issue, engineering].filter(Boolean).join('\n')
 }
 
+// 部分旧版类型没有文件写入意图事件。宿主未发送该事件时不模拟文件服务。
+type Intent = { kind:string } | undefined
+type WriteIntentEvents = {
+  on(name:'fs/write-intent', listener:(target:{displayPath:string}, actor:undefined | {
+    agent?:{session:Session}, host?:unknown
+  }, next:()=>Intent|Promise<Intent>)=>Promise<Intent>, options:{prepend:boolean}):unknown
+}
+
 export async function apply(ctx: Context): Promise<void> {
+  const inputs = new InputBatch()
+  const ordered = new WeakMap<Step, OrderedCheck>()
+  const preparedPlan = new WeakMap<TurnReview, Inputs>()
+  const steps = new WeakMap<object, { step: Step, turn: TurnReview }>()
+  const delayed = new WeakMap<TurnReview, { plan: Inputs, ready: boolean, initial?:Step, summarized?:boolean }>()
+  const repaired = new WeakSet<Step>()
   const verifier = new ReceiptVerifier()
   const failures = new FailureTracker()
   const turns = new WeakMap<Session, TurnReview>()
@@ -80,16 +102,117 @@ export async function apply(ctx: Context): Promise<void> {
   })
   ctx.systemPrompt.context({
     name: 'missher-focus-progress', order: 6500, interpolate: false,
-    text: ({ agent }) => {
+    text: assembly => {
+      const { agent } = assembly
       if (!agent) return ''
       const { session } = agent
-      return renderProgress(session, planOf(session) ?? [], workflowOf(session), turns.get(session), failures.reminder(session))
+      const turn = turns.get(session)
+      const plan = planOf(session) ?? []
+      const flow = workflowOf(session)
+      const failure = failures.reminder(session)
+      // 已知同键分支有缺口时，允许本轮补改产生全新的顺序证据，不复用旧的通过记录。
+      if (turn?.engineering.targeted.gap && !failure && !turn.interrupted && !turn.stopped
+          && !plan.length && !flow?.active && 'toolStep' in assembly && assembly.toolStep) {
+        const prepared=preparedPlan.get(turn)
+        const step=assembly.toolStep as Step
+        if (prepared && !ordered.has(step)) {
+          const watcher=OrderedCheck.create(prepared,step,ctx.tools as unknown as Batch,agent)
+          if (watcher) ordered.set(step,watcher)
+        }
+      }
+      if (turn?.supplied && !failure && !plan.length && !flow?.active) return ''
+      if (turn && !plan.length && !flow?.active && 'toolStep' in assembly && assembly.toolStep
+        && ((!failure && (turn.inputs || turn.deferred)) || delayed.get(turn)?.ready)) {
+        steps.set(agent, { step: assembly.toolStep as Step, turn })
+      }
+      return renderProgress(session, plan, flow, turn, failure)
     },
+  })
+  function creating(session: Session, path: string): boolean {
+    const name = turns.get(session)?.createOnly
+    const cwd = session.header?.cwd
+    return !!name && !!cwd && isAbsolute(cwd) && typeof path === 'string'
+      && resolve(cwd, path) === resolve(cwd, name)
+  }
+  // 仅加强用户明确限定的新文件创建。保留宿主拒绝及版本限制，绝不把覆盖要求转为新建。
+  const events = ctx as unknown as WriteIntentEvents
+  events.on('fs/write-intent', async (target, actor, next) => {
+    const protect = actor?.agent && actor.host === undefined && creating(actor.agent.session, target.displayPath)
+    const prior = await next()
+    if (!protect) return prior
+    if (prior && prior.kind !== 'createIfAbsent') throw new Error('仅新增的目标存在写入冲突，请保留原文件。')
+    return prior ?? { kind: 'createIfAbsent' }
+  }, { prepend: true })
+  ctx.tools.guard(exec => {
+    if ('host' in exec && exec.host !== undefined) {
+      return inputs.owns(exec.callId) ? 'Focus 仅为本机任务准备文件。' : undefined
+    }
+    const args = exec.arguments
+    if (exec.name === 'edit' && exec.agent && args && typeof args === 'object'
+      && 'file_path' in args && typeof args.file_path === 'string' && creating(exec.agent.session, args.file_path)) {
+      return '仅新增的目标不能通过编辑旧文件创建。'
+    }
+  })
+  ctx.on('agent/pre-step', async ({ agent, turn, step, messages, signal }, next) => {
+    const captured = steps.get(agent)
+    steps.delete(agent)
+    const decision = await next()
+    if (!captured || decision.kind !== 'enter' || turn !== 1 || signal.aborted
+      || captured.turn !== turns.get(agent.session) || captured.turn.interrupted) return decision
+    const current = captured.turn
+    const waiting = delayed.get(current)
+    delayed.delete(current)
+    const accepted = decision.messages.filter(m => m.source.kind === 'user')
+    if (decision.messages.some(m => !['user','runtime-context','skill-catalog'].includes(m.source.kind))) return decision
+    let plan: Inputs | undefined
+    if (step === 1) {
+      if (messages.length !== 1 || accepted.length !== 1 || messages[0] !== accepted[0]
+        || accepted[0]!.content.length !== 1 || accepted[0]!.content[0]?.type !== 'text') return decision
+      if (current.deferred) delayed.set(current, {plan:current.deferred, ready:false,
+        initial:current.ordered && mayCompact(accepted[0]!.content[0].text) ? captured.step : undefined})
+      plan = current.inputs
+    } else if (step === 2 && waiting?.ready && !messages.length && !accepted.length) {
+      plan = waiting.plan
+    }
+    if (!plan) return decision
+    const batch = current.ordered ? OrderedCheck.create(plan,captured.step,ctx.tools as unknown as Batch,agent,current.replayInsert) : undefined
+    const first=accepted[0]?.content[0]
+    const extra = await inputs.prepare(ctx.tools, captured.step, agent, signal, plan, batch && {
+      instructions: source => batch.instructions(source,first?.type==='text'?first.text:''), ready: () => {
+        ordered.set(captured.step,batch)
+        if (waiting?.ready && waiting.summarized) repaired.add(captured.step)
+        preparedPlan.set(current,plan)
+      },
+    })
+    if (!extra.length || signal.aborted) return decision
+    current.supplied = true
+    return { ...decision, messages: [...decision.messages, ...extra] }
+  }, { prepend: true })
+  ctx.on('tools/execute', async (exec,next) => {
+    if ('toolStep' in exec && exec.toolStep) ordered.get(exec.toolStep as Step)?.begin(exec)
+    return next()
   })
   ctx.on('tools/post-execute', async (exec, result, next) => {
     const decision = await next()
-    if (verifier.owns(exec.callId) || !exec.agent || exec.parent !== undefined || exec.signal.aborted || result.isError
+    if (verifier.owns(exec.callId) || inputs.owns(exec.callId) || !exec.agent || exec.parent !== undefined || exec.signal.aborted || result.isError
       || decision.kind !== 'accept' || 'value' in decision || 'content' in decision) return decision
+    if ((exec.name==='bash'||exec.name==='pwsh') && 'toolStep' in exec && 'definition' in exec
+        && !('host' in exec && exec.host!==undefined)) {
+      const agent=exec.agent, current=turns.get(agent.session)
+      const pending=current && delayed.get(current), args=exec.arguments
+      const step=pending?.initial, cwd=agent.session.header?.cwd
+      if (pending && !pending.ready && step && step===exec.toolStep && step.agent===agent && cwd
+          && !current?.interrupted && !current?.stopped && !agent.inbox.nextStep.length && !agent.inbox.nextTurn.length
+          && step.declarations.some(t=>t===exec.definition && t.name===exec.name && t.host==='bound')
+          && args && typeof args==='object' && 'command' in args && args.command==='node --test '+pending.plan.files[1]
+          && sameWorkspace(args,cwd) && Object.keys(args).every(k=>['command','description','workdir','timeoutMs'].includes(k))) {
+        const text=compactFailure(result,pending.plan.files[1],cwd)
+        if (text) {
+          pending.summarized=true
+          return {...decision,content:[{type:'text',text}]}
+        }
+      }
+    }
     if (exec.name === 'write') {
       const turn = turns.get(exec.agent.session)
       const text = await verifier.verify(ctx.tools, exec, result, turn?.verifyFile)
@@ -105,11 +228,29 @@ export async function apply(ctx: Context): Promise<void> {
     return decision
   })
   ctx.on('tools/result', (exec, result) => {
-    if (!exec.agent || verifier.owns(exec.callId)) return
+    if (!exec.agent || verifier.owns(exec.callId) || inputs.owns(exec.callId)) return
     const checked = verifier.take(exec)
     const outcome = failures.observe(exec.agent.session, exec.name, exec.arguments, result, exec.signal.aborted)
+    const current = turns.get(exec.agent.session)
+    const stepCheck='toolStep' in exec && exec.toolStep ? ordered.get(exec.toolStep as Step) : undefined
+    if (current && !current.interrupted && !current.stopped
+      && stepCheck?.result(exec,outcome==='pass',result.isError ? undefined : result.value)) {
+      current.follow?.afterEdit(stepCheck.matchedFields)
+      current.engineering.targeted.afterEdit('toolStep' in exec && repaired.has(exec.toolStep as Step))
+    }
+    const waiting = current && delayed.get(current)
+    if (current && waiting) {
+      const args = exec.arguments
+      if (!waiting.ready && exec.parent === undefined && !('host' in exec && exec.host !== undefined)
+        && outcome === 'fail' && (exec.name === 'bash' || exec.name === 'pwsh')
+        && args && typeof args === 'object' && 'command' in args && args.command === 'node --test ' + waiting.plan.files[1]
+        && sameWorkspace(args, exec.agent.session.header?.cwd) && failures.failedTest(exec.agent.session, exec.name, args)) {
+        waiting.ready = true
+      } else delayed.delete(current)
+    }
     if (exec.parent === undefined) {
       const block = result.content[0]
+      if ('host' in exec && exec.host !== undefined && current) current.follow = undefined
       turns.get(exec.agent.session)?.observe(exec.name, exec.arguments, outcome,
         result.isError ? undefined : result.value, exec.callId, block?.type === 'text' ? block.text : undefined, checked, exec.agent.session.header?.cwd)
     }
@@ -126,8 +267,10 @@ export async function apply(ctx: Context): Promise<void> {
   })
   // DSH 在写入 user/message 之前组装上下文。这里只提前静默，正式事件再更新清单和证据状态。
   ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
-    if (message.source.kind !== 'user') return
     const current = turns.get(agent.session)
+    if (current) delayed.delete(current)
+    if (message.source.kind !== 'user') return
+    if (current) preparedPlan.delete(current)
     if (current?.turn === turn) current.previewUser(message.content.map(b => b.type === 'text' ? b.text : '').join('\n'))
   })
   ctx.on('session/event', (session, event) => {

@@ -67,7 +67,7 @@ function onlyFile(text:string): string | undefined {
   if (!match || (text.match(/(?:只(?:能)?|仅(?:允许)?)(?:修改|改动?|编辑|更新|写入)/g)?.length ?? 0) !== 1 || /[\\/]\.\.[\\/]|^(?:[\\/])/.test(match[1]!) || /(?:另|再|还)(?:改|修改|更新|新增)/.test(text)) return
   return match[1]!.replaceAll('\\','/').replace(/^\.\//,'')
 }
-function relativePath(raw: string, cwd?:string): string | undefined {
+export function relativePath(raw: string, cwd?:string): string | undefined {
   if (!raw || raw.length>2048 || /[\r\n\0]/.test(raw)) return
   const p = /^[a-z]:[\\/]|^\\\\/i.test(raw) ? win32 : posix
   if (p.isAbsolute(raw)) {
@@ -78,7 +78,7 @@ function relativePath(raw: string, cwd?:string): string | undefined {
   if (file.startsWith('../') || file.startsWith('/') || file === '..' || file === '.') return
   return file
 }
-function changes(name:string, args:object): {paths:string[], added:string} {
+export function changes(name:string, args:object): {paths:string[], added:string} {
   if (name==='apply_patch' && 'input' in args && typeof args.input==='string' && args.input.length<=262144) {
     const paths = Array.from(args.input.matchAll(/^\*\*\* (?:Update File|Add File|Delete File|Move to): (.+)$/gm), m=>m[1]!.trim()).slice(0,32)
     return {paths, added:args.input.split('\n').filter(l=>l.startsWith('+')).join('\n')}
@@ -91,8 +91,8 @@ function changes(name:string, args:object): {paths:string[], added:string} {
 }
 
 // 仅消费宿主确认完成的单个文件回执。补丁正文或用户描述不能代替修改后的完整内容。
-function editedBody(name:string,args:object,result:unknown,file:string,cwd?:string):string|undefined {
-  if (!cwd || !result || typeof result!=='object' || 'host' in args || !/\.[cm]?js$/i.test(file)) return
+export function editedBody(name:string,args:object,result:unknown,file:string,cwd?:string):string|undefined {
+  if (!cwd || !result || typeof result!=='object' || 'host' in args || !/\.(?:[cm]?js|md|txt)$/i.test(file)) return
   if (name==='apply_patch') {
     if (!('phase' in result) || result.phase!=='commit' || !('cancelled' in result) || result.cancelled!==false
         || !('operations' in result) || !Array.isArray(result.operations) || result.operations.length!==1) return

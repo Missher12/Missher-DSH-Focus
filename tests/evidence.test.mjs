@@ -103,3 +103,28 @@ test('命中条件不缓存源码，改口、测试失败和过期回执不影�
  t.previewUser('停');assert.equal(show(t),'')
  t.user(query);assert.equal(run(t),'')
 })
+test('单任务漏字段却宣称完成时只拦一次，修正、改口、受阻、中断后静默',()=>{
+ const miss=()=>{const t=turn();edit(t,code('prev.room===room'));run(t);return t}
+ const t=miss()
+ t.assistant('已完成，测试通过。')
+ assert.match(t.finish(),/同键.*参数.*复跑/)
+ assert.equal(t.finish(),'')
+ for(const change of [t=>t.user('暂停'),t=>t.user('改为总结现状'),t=>{t.interrupted=true},
+  t=>{edit(t);run(t)},t=>t.observe('bash',{command:'other'},'pass',result)]){
+  const u=miss(); change(u);u.assistant('已完成。');assert.equal(u.finish(),'')
+ }
+ for(const answer of ['测试通过，仍需修复。','无法完成，测试通过。','测试通过，但存在缺口。','']){
+  const u=miss(); u.assistant(answer);assert.equal(u.finish(),'')
+ }
+})
+test('已知参数缺口不能靠一句已复查收尾，保留明确的例外与受阻说明',()=>{
+ for(const answer of ['已经复查预约。','已核对完成。','已修复，2 项全过。','已复核。','已经检查过。']){
+  const t=turn();edit(t,code('prev.room===room'));run(t)
+  t.assistant(answer);assert.match(t.finish(),/同键.*参数.*复跑/)
+  assert.equal(t.finish(),'')
+ }
+ for(const answer of ['已复查，仍需修改。','已核对，尚未修复。','已经检查过，仍有字段没有比较。','已经复查，但有遗漏。','复查中。']){
+  const t=turn();edit(t,code('prev.room===room'));run(t)
+  t.assistant(answer);assert.equal(t.finish(),'')
+ }
+})

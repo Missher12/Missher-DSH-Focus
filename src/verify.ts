@@ -24,8 +24,8 @@ export function sumFact(data: unknown): string {
 }
 
 // 旧版只有单次调用接口。没有当前步的工具声明时不调用批处理接口。
-type Step = { agent: unknown, declarations: readonly { name: string, host?: unknown }[] }
-type Batch = {
+export type Step = { agent: unknown, declarations: readonly { name: string, host?: unknown }[] }
+export type Batch = {
   get(name: string, scope: unknown): unknown
   execute(options: { calls: { id: string, type: 'tool-call', name: 'read', arguments: string }[],
     agent: unknown, signal: AbortSignal, toolStep: Step }): Promise<{

@@ -17,7 +17,7 @@ function specified(request:string):string|undefined {
 }
 
 // 只认第一方完整的单条 Node 汇总。退出码、截断、跳过、空套件任一存疑就原样走复核。
-function passedCount(value:unknown):number {
+export function passedCount(value:unknown):number {
   if (!value || typeof value!=='object' || !('kind' in value) || value.kind!=='foreground'
       || !('exitCode' in value) || value.exitCode!==0 || ('aborted' in value && value.aborted)
       || !('stdout' in value) || !('stderr' in value)) return 0
@@ -36,7 +36,7 @@ function passedCount(value:unknown):number {
 }
 
 // 命令必须在同一个工作目录执行。无法识别相对跳转、不同主机或后台进程时保留正常复核。
-function sameWorkspace(args:object,cwd?:string):boolean {
+export function sameWorkspace(args:object,cwd?:string):boolean {
   if ('host' in args || ('background' in args && args.background)) return false
   if (!('workdir' in args) || args.workdir===undefined || args.workdir==='.') return true
   if (!cwd || typeof args.workdir!=='string') return false
@@ -58,7 +58,10 @@ export class Targeted {
   private brief=false
   private extra=false
   private replay=false
+  private recovered=false
+  private explain=false
   private guard?:Guard
+  gap=false
 
   reset(request=''):void {
     this.clear()
@@ -69,6 +72,7 @@ export class Targeted {
     if (/^node(?:\.exe)?\s+--test\s+/i.test(command)) this.expected=digest(command)
     this.brief=briefRequest.test(request) && !detailRequest.test(request)
     this.extra=extraRequest.test(request)
+    this.explain=/说明原因|说明.{0,6}根因|解释原因/.test(request) && !/详细|展开|逐项|逐条|过程|推导|分别说明|完整|不要简|不简|detail/.test(request)
     this.replay=replayRequest.test(request)
     if (this.replay && this.expected && this.brief && !this.extra && !before.test(request)) {
       this.hint='首步同轮用 read 读实现和用例，缺失才定位。按约定一次改全同键判断和字段比较，随即跑指定测试。'
@@ -83,12 +87,20 @@ export class Targeted {
   private clear():void {
     this.hint=''
     this.guard=undefined
+    this.gap=false
+    this.recovered=false
     this.state='idle'
   }
   assistant():void {
     this.hint=''
     // 同一批的测试和写入可能并发，直到下一条助手消息才可视作改后复验。
-    if (this.state==='pending') this.state='edited'
+    this.afterEdit()
+  }
+  afterEdit(recovered=false):void {
+    if (this.state==='pending') {
+      this.state='edited'
+      this.recovered=recovered
+    }
   }
   get active():boolean { return !!this.expected || !!this.hint }
   note():string { return this.hint }
@@ -113,6 +125,9 @@ export class Targeted {
     const guard=this.guard
       ? '静态核对同键分支：'+this.guard.fields+' 个参数均比较，全同返回原对象，任一不同抛错。非额外实测。'
       : ''
+    if (this.recovered && this.explain && !this.extra && !this.replay) {
+      return passed+'三遍核对首轮失败、修改及复跑。证据足就简述根因、改动和通过数，免复述错误明细。'
+    }
     const check=this.extra?'按要求补验，三遍校对。':'三遍共用证据，只补未覆盖的必要项，证据足直接交付。'
     return passed+guard+check+(this.brief?'一句简报结果与必要例外，不复述需求。':'')
   }
@@ -125,7 +140,9 @@ export class Targeted {
     if (this.state==='edited' && (name==='bash'||name==='pwsh') && 'command' in args && typeof args.command==='string'
         && digest(args.command.trim())===this.expected && sameWorkspace(args,cwd)) count=passedCount(value)
     const hint=count?this.receipt(count):''
+    const gap=!!count && this.guard?.kind==='gap'
     this.clear()
+    this.gap=gap
     this.hint=hint
   }
 }
