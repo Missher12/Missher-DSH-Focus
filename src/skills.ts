@@ -33,10 +33,13 @@ export function hasVisibleSkillBody(session: Session, result: ToolExecutionSucce
   const skill = bundledSkills.find(item => item.name === value.name && item.content === value.content)
   const rendered = result.content[0]
   if (!skill || result.content.length !== 1 || rendered?.type !== 'text' || !rendered.text.includes(skill.content)) return false
-  return session.deriveMessages().some(message => {
+  const messages = session.deriveMessages()
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]!
     const fromSkill = message.role === 'tool' && !message.isError
       || message.role === 'user' && message.source.kind === 'skill-invocation' && message.source.name === skill.name
     const previous = message.content[0]
-    return fromSkill && message.content.length === 1 && previous?.type === 'text' && previous.text === rendered.text
-  })
+    if (fromSkill && message.content.length === 1 && previous?.type === 'text' && previous.text === rendered.text) return true
+  }
+  return false
 }

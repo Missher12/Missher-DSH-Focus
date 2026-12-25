@@ -1,11 +1,21 @@
+import { createHash } from 'node:crypto'
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 
-interface Attempt { name: string; reason: string; repeated: boolean; acknowledged: boolean; masked: boolean; testFailed: boolean }
+interface Attempt { name: string; reason?: string; repeated: boolean; acknowledged: boolean; masked: boolean; testFailed: boolean }
 
 const isShellTool = (name: string): boolean => name === 'bash' || name === 'pwsh'
 
 export function callKey(name: string, args: unknown): string | undefined {
   try {
+    // 常见的单命令无需两次分配、排序和重建对象。额外工作目录或环境参数走完整比较。
+    if (isShellTool(name) && args && typeof args === 'object' && !Array.isArray(args)) {
+      const command = Object.getOwnPropertyDescriptor(args, 'command')
+      if (command?.enumerable && typeof command.value === 'string'
+          && Object.keys(args).every(key => key === 'command' || key === 'description')) {
+        const value = JSON.stringify({ command: command.value })
+        return value.length <= 16_384 ? name + '\n' + value : undefined
+      }
+    }
     // 原生命令工具的 description 仅用于界面展示，不改变实际操作。
     const inputs = isShellTool(name) && args !== null && typeof args === 'object' && !Array.isArray(args)
       ? Object.fromEntries(Object.entries(args).filter(([key]) => key !== 'description')) : args
@@ -63,19 +73,24 @@ export class FailureTracker {
       if (v && typeof v === 'object' && 'kind' in v
         && (v.kind !== 'foreground' || !('exitCode' in v) || typeof v.exitCode !== 'number'
           || 'aborted' in v && v.aborted === true)) return 'skip'
-      if (!v || typeof v !== 'object' || !('kind' in v)) outcome = 'skip'
+      // 仅兼容旧版明确的成功回执。缺字段、未知状态、取消都不能清除已有失败。
+      if (v === 'ok') outcome = 'skip'
+      else if (!v || typeof v !== 'object' || !('kind' in v)) return 'skip'
     }
     const failure = failureReason(name, args, result)
     if (!failure && !attempts?.size) return outcome
     const key = callKey(name, args)
     if (key === undefined) return failure ? 'fail' : outcome
     if (failure === undefined) { attempts?.delete(key); return outcome }
-    const { reason, masked, testFailed } = failure
-    if (reason.length > 16_384) return 'fail'
+    // 大日志也要替换旧记录，但不能触发预读或判定同因。指纹只用于提示，绝不当作通过凭据。
+    const { masked } = failure
+    const reason = failure.reason.length <= 16_384
+      ? createHash('sha256').update(failure.reason, 'utf16le').digest('hex') : undefined
+    const testFailed = !!reason && failure.testFailed
     if (!attempts) { attempts = new Map(); this.sessions.set(session, attempts) }
     const previous = attempts.get(key)
     attempts.delete(key)
-    attempts.set(key, { name, reason, repeated: previous?.reason === reason, acknowledged: false, masked, testFailed })
+    attempts.set(key, { name, reason, repeated: !!reason && previous?.reason === reason, acknowledged: false, masked, testFailed })
     if (attempts.size > 24) attempts.delete(attempts.keys().next().value!)
     return 'fail'
   }
@@ -93,7 +108,9 @@ export class FailureTracker {
   }
 
   reminder(session: object): string {
-    const pending = [...(this.sessions.get(session)?.values() ?? [])].filter(item => !item.acknowledged)
+    const attempts = this.sessions.get(session)
+    if (!attempts?.size) return ''
+    const pending = [...attempts.values()].filter(item => !item.acknowledged)
     if (!pending.length) return ''
     const report = pending.some(item => item.masked)
       ? '测试报告提醒：退出码为 0，但完整测试报告显示失败。以报告和后续实测为准。\n' : ''

@@ -1,3 +1,4 @@
+import { sameWorkspace } from './targeted.ts'
 import { Follow } from './follow.ts'
 import { join } from 'node:path'
 import { eligible } from './ordered.ts'
@@ -6,16 +7,16 @@ import { createHash } from 'node:crypto'
 import type { TodoItem } from '@deepseek-ai/dsh-tool-todo'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { requestedFile, readbackConfirmed, type VerifiedBody } from './verify.ts'
-import { Engineering } from './engineering.ts'
+import { Engineering, relativePath } from './engineering.ts'
 import { MaterialReads } from './reads.ts'
 import { callKey, type Outcome } from './runtime.ts'
 
 type Check = { files: Set<string>, status: 'pass' | 'fail' | 'stale' }
-const fingerprint = (text: string) => createHash('sha256').update(text).digest('hex')
+const fingerprint = (text: string) => createHash('sha256').update(text, 'utf16le').digest('hex')
 const fileKey = (path: string) => fingerprint(path.replaceAll('\\', '/').replace(/^(?:\.\/)+/, ''))
 
 // 只识别单条校验命令与明确点名的文件。既不解释脚本依赖，也不执行历史命令。
-function checkFiles(command: string): Set<string> | undefined {
+function checkFiles(command: string, cwd?: string): Set<string> | undefined {
   if (command.length > 4096 || /[\n\r;&|`<>]/.test(command)) return
   const tokens = command.match(/"[^"]*"|'[^']*'|[^\s"']+/g)?.map(s => s.replace(/^["']|["']$/g, ''))
   if (!tokens?.length || tokens.length > 64) return
@@ -29,7 +30,14 @@ function checkFiles(command: string): Set<string> | undefined {
       && (args.includes('--test') || /^(?:pytest|unittest)$/i.test(script ?? '')
         || /(?:^|[-_.\\/])(?:test[s]?|check|verify|audit|validate|lint)(?:[-_.]|$)/i.test(script?.split(/[\\/]/).at(-1) ?? ''))
   if (!isTest) return
-  return new Set(args.filter(arg => !arg.startsWith('-') && !/[*?$]/.test(arg)).map(fileKey))
+  const files = new Set<string>()
+  for (const arg of args) {
+    if (arg.startsWith('-') || /[*?$]/.test(arg)) continue
+    files.add(fileKey(arg))
+    const file = cwd && relativePath(arg,cwd)
+    if (file && file !== arg) files.add(fileKey(file))
+  }
+  return files
 }
 
 // 明确叫停时直接静默。保守限制自动续步，同时区分界面里的控件名称。
@@ -39,9 +47,9 @@ const qualified = /[?？]|未能|(?:未|没(?:有)?)(?:全部|完全|都|全)?(?
 const completion = /(?:全部已?|均已|都已?|所有.{0,8}已?)(?:完成|通过|达标|做好了|搞定)|(?:^|[。！\n])\s*(?:任务)?(?:已完成(?:全部任务)?|已搞定|完成了)(?:[。！\s，]|$)|(?:检查|测试|验证|验收)(?:均|已)?通过|\b(?:all (?:done|complete|completed|passed|tests passed)|everything passed)\b/i
 
 // 只读本轮用户的任务描述，不从文件或工具返回值中推断意图。
-function materialTask(text: string): boolean {
+function materialTask(text: string, blocked: boolean): boolean {
   const request = text.slice(0, 2048)
-  return !stopRequest.test(request)
+  return !(text.length <= 2048 ? blocked : stopRequest.test(request))
     && !/如何|怎么|解释|修复|调试|开发|重构|代码|按钮|\b(?:refactor|debug|implement|fix)\b/i.test(request)
     && /整理|汇总|归纳|合并|提取|汇编|归档|去重|汇集|\b(?:summari[sz]e|extract|consolidate|deduplicate|merge)\b/i.test(request)
     && /资料|文档|文件|附件|报表|清单|数据|表格|记录|材料|明细|台账|表单|笔记|表|名单|报告|\.(?:md|txt|json)\b|\b(?:csv|tsv|xlsx?|pdf|documents?|files?|tables?|records?|notes?)\b/i.test(request)
@@ -150,6 +158,7 @@ export class TurnReview {
   quiet = false
   private claimed = false
   private enabled = false
+  private blocked = false
   private multi = false
   private remaining = 0
   private requested = false
@@ -161,8 +170,9 @@ export class TurnReview {
     this.verified = undefined
     this.follow = undefined
     this.stopped = stopSignal.test(text)
-    this.materials = !this.stopped && materialTask(text)
-    this.engineering.reset(this.stopped || this.materials || stopRequest.test(text) ? '' : text)
+    this.blocked = this.stopped || stopRequest.test(text)
+    this.materials = !this.stopped && materialTask(text, this.blocked)
+    this.engineering.reset(this.blocked || this.materials ? '' : text)
     this.verifyFile = this.materials ? requestedFile(text) : undefined
     this.mismatch = ''
     this.direction = this.verifyFile ? selectionDirection(text) : undefined
@@ -176,7 +186,7 @@ export class TurnReview {
     this.replayInsert = false
     this.supplied = false
     this.createOnly = undefined
-    if (this.turn === 1 && !this.stopped && !stopRequest.test(text)) {
+    if (this.turn === 1 && !this.blocked) {
       const targeted = this.engineering.targeted.active
       this.inputs = inputPlan(text, this.direct && this.opening === 'sources', targeted)
       if (!this.inputs && targeted) this.deferred = afterFailure(text)
@@ -199,7 +209,7 @@ export class TurnReview {
     this.started = true
     this.createOnly = this.inputs?.create
     this.inputs = this.deferred = undefined
-    this.enabled = !!text.trim() && !this.stopped && !stopRequest.test(text)
+    this.enabled = !!text.trim() && !this.blocked
     this.multi = false
     this.remaining = 0
   }
@@ -237,29 +247,34 @@ export class TurnReview {
     }
     if (outcome === 'pass' && this.checks.size) {
       if ((name === 'edit' || name === 'write') && 'file_path' in args && typeof args.file_path === 'string') {
-        this.invalidate(args.file_path)
+        this.invalidate(args.file_path, cwd)
       } else if (name === 'apply_patch' && 'input' in args && typeof args.input === 'string') {
         for (const match of args.input.matchAll(/^\*\*\* (?:(?:Update|Add|Delete) File|Move to): (.+)$/gm)) {
-          this.invalidate(match[1]!.trim())
+          this.invalidate(match[1]!.trim(), cwd)
         }
       }
     }
     if (!this.multi && !this.checks.size) return
     if (name !== 'bash' && name !== 'pwsh' || !('command' in args) || typeof args.command !== 'string') return
-    const files = checkFiles(args.command)
-    if (!files) return
+    if (args.command.length > 4096) return
     const key = callKey(name, args)
     if (!key) return
-    const id = fingerprint(key)
+    const base = cwd && sameWorkspace(args, cwd) ? cwd : undefined
+    const id = fingerprint((base ?? '') + '\0' + key)
+    // 只复用解析出的点名文件，当前结果始终覆盖旧状态。
+    const files = this.checks.get(id)?.files ?? checkFiles(args.command, base)
+    if (!files) return
     this.checks.delete(id)
     this.checks.set(id, { files, status: outcome })
     if (this.checks.size > 24) this.checks.delete(this.checks.keys().next().value!)
   }
 
-  private invalidate(path: string): void {
+  private invalidate(path: string, cwd?: string): void {
     const file = fileKey(path)
+    const local = cwd && relativePath(path, cwd)
+    const alias = local && local !== path ? fileKey(local) : undefined
     for (const check of this.checks.values()) {
-      if (check.status === 'pass' && check.files.has(file)) check.status = 'stale'
+      if (check.status === 'pass' && (check.files.has(file) || (alias && check.files.has(alias)))) check.status = 'stale'
     }
   }
 

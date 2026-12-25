@@ -9,6 +9,14 @@ type Reference = { id: string, kind: 'read' | 'write', body?: string }
 
 // 资料与点名单文件的小改共用。仅识别原生、完整、未改写的行窗口。其他版本格式、额外说明和截断结果均原样保留。
 export function fullRead(result: ToolExecutionSuccess) {
+  return validateRead(result, true)
+}
+
+// 缓存上限为 2048 个固定行号，不含文件内容。
+const prefixes: string[] = []
+
+// 在宿主原文上逐段核对，不拼装第二份带行号的全文。只有比对写入值时才需要无行号正文。
+function validateRead(result: ToolExecutionSuccess, needText: boolean) {
   const { value, content } = result
   const block = content[0]
   if (content.length !== 1 || block?.type !== 'text' || block.text.length > 98_304
@@ -16,16 +24,29 @@ export function fullRead(result: ToolExecutionSuccess) {
     || typeof value.path !== 'string' || !value.path || value.path.length > 4096
     || value.offset !== 1 || !Array.isArray(value.lines) || !value.lines.length
     || value.lines.length !== value.totalLines || value.lines.length > 2048) return
-  let size = 0
+  const rendered = block.text
+  const header = '<path>' + value.path + '</path>\n<type>file</type>\n<content>\n'
+  if (!rendered.startsWith(header)) return
+  const rows = value.lines
+  let size = 0, cursor = header.length
   const lines: string[] = []
-  for (const row of value.lines) {
-    if (!row || typeof row !== 'object' || Array.isArray(row) || row.number !== lines.length + 1 || typeof row.text !== 'string'
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]
+    if (!row || typeof row !== 'object' || Array.isArray(row) || row.number !== i + 1 || typeof row.text !== 'string'
       || (size += row.text.length) > 65_536 || /[\r\n]|\(line truncated to \d+ chars\)/.test(row.text)) return
-    lines.push(row.text)
+    const prefix = prefixes[i] ??= (i + 1) + ': '
+    if (!rendered.startsWith(prefix, cursor)) return
+    cursor += prefix.length
+    const end = cursor + row.text.length
+    if (rendered.slice(cursor, end) !== row.text) return
+    cursor = end
+    if (rendered.charCodeAt(cursor++) !== 10) return
+    if (needText) lines.push(row.text)
   }
-  const numbered = lines.map((line, i) => `${i + 1}: ${line}`).join('\n')
-  const expected = `<path>${value.path}</path>\n<type>file</type>\n<content>\n${numbered}\n\n(End of file - total ${lines.length} lines)\n</content>`
-  if (expected === block.text) return { path: value.path, rendered: expected, text: lines.join('\n') }
+  const footer = '\n(End of file - total ' + rows.length + ' lines)\n</content>'
+  if (cursor + footer.length === rendered.length && rendered.endsWith(footer)) {
+    return { path: value.path, rendered, text: lines.join('\n') }
+  }
 }
 
 /** 只留本轮调用编号和指纹。不缓存正文，不请求文件系统，不代替工具。 */
@@ -59,10 +80,14 @@ export class MaterialReads {
 
   summarize(session: Session, result: ToolExecutionSuccess): string | undefined {
     if (!this.refs.size) return
-    const read = fullRead(result)
-    if (!read) return
-    const ref = this.refs.get(digest(read.path))
+    const v = result.value
+    if (!v || typeof v !== 'object' || !('path' in v)) return
+    const path = v.path
+    if (typeof path !== 'string' || path.length > 4096) return
+    const ref = this.refs.get(digest(path))
     if (!ref) return
+    const read = validateRead(result, ref.kind === 'write')
+    if (!read || read.path !== path) return
     const messages = session.deriveMessages()
     let found = false
     for (let i = messages.length - 1; i >= Math.max(0, messages.length - 80); i--) {

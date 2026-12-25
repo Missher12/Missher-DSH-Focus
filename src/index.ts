@@ -7,7 +7,7 @@ import type { Batch, Step } from './verify.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-agent'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage } from '@deepseek-ai/dsh-llm/message'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import { ReceiptVerifier, readbackConfirmed } from './verify.ts'
@@ -39,8 +39,8 @@ function stateReader<S>(registered: unknown, legacy: (session: Session) => unkno
 export function renderProgress(session: Session, plan: ReturnType<typeof focusProjection.init>,
   workflow: ReturnType<typeof workflowProjection.init> | undefined, turn: TurnReview | undefined, failure: string): string {
   if (turn?.stopped) return ''
-  const visible = !!workflow?.planSource && plan.some(t => t.status !== 'completed')
-    && hasVisiblePlan(session, workflow.planSource, plan)
+  const pending = plan.some(t => t.status !== 'completed')
+  const visible = !!workflow?.planSource && pending && hasVisiblePlan(session, workflow.planSource, plan)
   const warning = turn?.invalidReceipt ? '写入回执的 JSON 有语法错误，核对实际文件及格式要求。' : ''
   const issue = [failure || turn?.note(), warning].filter(Boolean).join('\n')
   const change = workflow?.userFollowup || workflow?.recheck
@@ -50,11 +50,11 @@ export function renderProgress(session: Session, plan: ReturnType<typeof focusPr
     if (follow) return follow
     const targeted = turn?.engineering.targeted.note()
     if (targeted && !engineering && !plan.length && !workflow?.active) return targeted
-    if (turn?.visibleReadback(session) && (visible || !plan.some(t => t.status !== 'completed'))) {
+    if (turn?.visibleReadback(session) && (visible || !pending)) {
       return '刚写的 JSON 已由宿主回读比对。用可见原文和写入值三遍校对，核算业务、查漏、校准答复。证据足直接交付，勿重复读或另写验证脚本。指定测试、复杂计算、冲突、变更或缺证据时按需补查。'
         + (turn.brief ? '一句简报结果与必要例外，不复述明细。' : '')
     }
-    if (turn?.opening && !plan.some(t => t.status !== 'completed')) {
+    if (turn?.opening && !pending) {
       const planStep = turn.opening === 'plan' ? '清单更新和当步独立工具同轮，通过再勾完。' : ''
       if (turn.direct) {
         return '整理资料时，首步直接同轮读取点名原件（read），缺失才定位。' + planStep
@@ -66,7 +66,7 @@ export function renderProgress(session: Session, plan: ReturnType<typeof focusPr
     if (visible && (turn?.quiet || (turn?.materials && !workflow?.changed))) return engineering || ''
   }
   // 失去清单正文时补发有界摘要。失败、变更和证据缺口不能被普通进度盖住。
-  const summary = visible && issue ? '' : renderPlan(plan, visible)
+  const summary = !pending || (visible && issue) ? '' : renderPlan(plan, visible)
   const stage = !issue || change || workflow?.planDone ? renderWorkflow(workflow) : ''
   return [summary, stage, issue, engineering].filter(Boolean).join('\n')
 }
