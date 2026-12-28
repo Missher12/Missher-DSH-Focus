@@ -72,7 +72,7 @@ export class FailureTracker {
       const v = result.value
       if (v && typeof v === 'object' && 'kind' in v
         && (v.kind !== 'foreground' || !('exitCode' in v) || typeof v.exitCode !== 'number'
-          || 'aborted' in v && v.aborted === true)) return 'skip'
+          || 'aborted' in v && v.aborted === true || 'timedOut' in v && v.timedOut === true)) return 'skip'
       // 仅兼容旧版明确的成功回执。缺字段、未知状态、取消都不能清除已有失败。
       if (v === 'ok') outcome = 'skip'
       else if (!v || typeof v !== 'object' || !('kind' in v)) return 'skip'

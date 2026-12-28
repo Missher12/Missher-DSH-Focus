@@ -169,3 +169,20 @@ test('后台、取消和未知状态不作为通过凭据，长文件写入仍�
   assert.equal(tracker.observe(session,'write',{content:'x'.repeat(32000)},succeeded),'pass')
   assert.equal(tracker.observe(session,'write',{},succeeded,true),'skip')
 })
+
+test('已超时的前台回执不能用退出码 0 清除失败或证明测试已通过', async () => {
+  const { passedCount } = await import('../src/targeted.ts')
+  const value = { kind:'foreground',exitCode:0,stdout:{text:
+    'ℹ tests 1\nℹ suites 0\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 5\n'},stderr:{text:''} }
+  assert.equal(passedCount(value),1)
+  for (const shell of ['bash','pwsh']) {
+    const tracker = new FailureTracker(), session = {}, args = {command:'node --test spec.mjs'}
+    tracker.observe(session,shell,args,failed('未通过'))
+    const expired = {...value,timedOut:true}
+    assert.equal(tracker.observe(session,shell,args,{isError:false,value:expired}),'skip')
+    assert.equal(passedCount(expired),0)
+    assert.match(tracker.reminder(session),/曾失败/)
+    assert.equal(tracker.observe(session,shell,args,{isError:false,value}),'pass')
+    assert.equal(tracker.reminder(session),'')
+  }
+})

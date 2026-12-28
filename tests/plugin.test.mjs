@@ -334,3 +334,17 @@ test('收尾复核让用户排队消息优先，取消、跨轮和插件通知�
   await stop(2)
   assert.equal(sent.length, 1)
 })
+
+test('插件在轮中启用，缺少 turn/start 时也按会话在 turn/end 清理失败提醒', async t => {
+  const { ctx, session, execute, assemble } = await harness(t)
+  ctx.tools.register({
+    name: 'focus_late_failure', description: '失败清理检查',
+    parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },
+    execute: async () => { throw new Error('late failure') },
+  })
+  assert.equal((await execute('focus_late_failure', {})).isError, true)
+  assert.match(focusContext(await assemble()), /曾失败/)
+  session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  assert.equal(focusContext(await assemble()), '')
+})

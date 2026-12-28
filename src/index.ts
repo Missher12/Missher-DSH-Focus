@@ -279,12 +279,15 @@ export async function apply(ctx: Context): Promise<void> {
       turns.set(session, new TurnReview(event.data.turn))
       return
     }
-    const current = turns.get(session)
-    if (!current) return
+    // 中途启用插件可能未收到 turn/start，仍需清除此会话的失败记录。
     if (event.type === 'turn/end') {
       turns.delete(session)
       failures.clear(session)
-    } else if (event.type === 'user/message' && event.surfaceOp === 'append' && event.data.source.kind === 'user') {
+      return
+    }
+    const current = turns.get(session)
+    if (!current) return
+    if (event.type === 'user/message' && event.surfaceOp === 'append' && event.data.source.kind === 'user') {
       current.user(event.data.content.map(b => b.type === 'text' ? b.text : '').join('\n'))
     } else if (event.type === 'todo/write') {
       current.plan(event.data.todos)

@@ -20,6 +20,7 @@ function specified(request:string):string|undefined {
 export function passedCount(value:unknown):number {
   if (!value || typeof value!=='object' || !('kind' in value) || value.kind!=='foreground'
       || !('exitCode' in value) || value.exitCode!==0 || ('aborted' in value && value.aborted)
+      || ('timedOut' in value && value.timedOut)
       || !('stdout' in value) || !('stderr' in value)) return 0
   const lines:string[]=[]
   for (const stream of [value.stdout,value.stderr]) {
