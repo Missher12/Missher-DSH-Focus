@@ -348,3 +348,34 @@ test('插件在轮中启用，缺少 turn/start 时也按会话在 turn/end 清�
   session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
   assert.equal(focusContext(await assemble()), '')
 })
+
+test('规划模式只给方案提示，退出后在同一会话恢复清单和三遍校对', async t => {
+  const { session, execute, assemble } = await harness(t)
+  await execute('todo_write', { todos: [
+    { content: '核对报价', status: 'in_progress' }, { content: '核对总价', status: 'pending' },
+  ] })
+  const guide = v => v.sections.find(item => item.name === 'missher-focus-guidance').text
+  const ordinary = await assemble()
+  assert.match(guide(ordinary), /小事直办/)
+  assert.ok(focusContext(ordinary))
+  let plan
+  const original = session.readonlyView?.bind(session)
+  Object.defineProperty(session, 'readonlyView', { value: () => {
+    const view = original?.()
+    return { ...view, getState: key => key === 'plan' ? plan : view?.getState(key) }
+  } })
+  for (const state of [{ active: true }, { wanted: true }, { running: { wanted: true } },
+    { active: true, running: { wanted: false } }, null]) {
+    plan = { value: state, meta: { registered: true, error: state === null } }
+    const preview = await assemble()
+    assert.match(guide(preview), /只准备方案.*三遍校对/)
+    assert.doesNotMatch(guide(preview), /小事直办|改后复验/)
+    assert.equal(focusContext(preview), '')
+  }
+  for (plan of [{ value: { active: false, entered: true, wanted: false } },
+    { value: { active: true, entered: true, wanted: false } }, { meta: { registered: false } }, undefined]) {
+    const after = await assemble()
+    assert.equal(guide(after), guide(ordinary))
+    assert.equal(focusContext(after), focusContext(ordinary))
+  }
+})

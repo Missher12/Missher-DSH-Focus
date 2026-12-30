@@ -15,7 +15,7 @@ import { TurnReview } from './review.ts'
 import { FailureTracker } from './runtime.ts'
 import { focusProjection, hasVisiblePlan, renderPlan } from './plan.ts'
 import { workflowProjection, renderWorkflow } from './workflow.ts'
-import { bundledSkills, guidance, hasVisibleSkillBody } from './skills.ts'
+import { bundledSkills, guidance, planningGuidance, hasVisibleSkillBody } from './skills.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -25,6 +25,21 @@ declare module '@deepseek-ai/dsh-llm' {
 
 export const name = 'dsh-focus'
 export const inject = ['systemPrompt', 'skills', 'tools', 'sessionProjections']
+
+// 只读宿主当前的规划选择。退出后 entered 仍为真，不能据此继续拦截。
+function planning(session: Session): boolean {
+  type PlanEntry = {
+    meta?: { registered?: boolean, error?: boolean }
+    value?: { active?: boolean, wanted?: boolean | null, running?: { wanted?: boolean } | null }
+  }
+  const host = session as unknown as { readonlyView?(): { getState?(key: string): PlanEntry | undefined } }
+  const entry = host.readonlyView?.()?.getState?.('plan')
+  if (!entry || entry.meta?.registered === false) return false
+  const state = entry.value
+  // 已成功的 /plan off 从下一步生效，宿主在组装提示后才写回 active。
+  if (entry.meta?.error === true || state?.running?.wanted === true) return true
+  return (state?.wanted ?? state?.active) === true
+}
 
 // 0.2.2 返回就绪句柄；0.2.1 返回释放函数，仍通过旧注册表读取。
 function stateReader<S>(registered: unknown, legacy: (session: Session) => unknown): (session: Session) => S | undefined {
@@ -98,7 +113,7 @@ export async function apply(ctx: Context): Promise<void> {
     session => ctx.sessionProjections.stateOf(session, 'missherFocusWorkflow'))
   ctx.systemPrompt.section({
     name: 'missher-focus-guidance', order: 6500, interpolate: false,
-    text: ({ agent }) => agent ? guidance : '',
+    text: ({ agent }) => !agent ? '' : planning(agent.session) ? planningGuidance : guidance,
   })
   ctx.systemPrompt.context({
     name: 'missher-focus-progress', order: 6500, interpolate: false,
@@ -106,6 +121,10 @@ export async function apply(ctx: Context): Promise<void> {
       const { agent } = assembly
       if (!agent) return ''
       const { session } = agent
+      if (planning(session)) {
+        steps.delete(agent)
+        return ''
+      }
       const turn = turns.get(session)
       const plan = planOf(session) ?? []
       const flow = workflowOf(session)
@@ -158,7 +177,7 @@ export async function apply(ctx: Context): Promise<void> {
     steps.delete(agent)
     const decision = await next()
     if (!captured || decision.kind !== 'enter' || turn !== 1 || signal.aborted
-      || captured.turn !== turns.get(agent.session) || captured.turn.interrupted) return decision
+      || planning(agent.session) || captured.turn !== turns.get(agent.session) || captured.turn.interrupted) return decision
     const current = captured.turn
     const waiting = delayed.get(current)
     delayed.delete(current)
@@ -301,7 +320,8 @@ export async function apply(ctx: Context): Promise<void> {
   })
   ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
     const current = turns.get(agent.session)
-    if (!current || current.turn !== turn || signal.aborted || agent.inbox.nextStep.length || agent.inbox.nextTurn.length) return
+    if (!current || current.turn !== turn || signal.aborted || agent.inbox.nextStep.length || agent.inbox.nextTurn.length
+      || planning(agent.session)) return
     const text = current.finish()
     if (!text) return
     // 使用独立的通知来源，不能冒充用户提出新要求，也不能在轮次结束后唤醒会话。

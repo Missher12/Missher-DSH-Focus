@@ -7,7 +7,9 @@ import type { ToolExecutionSuccess } from '@deepseek-ai/dsh-tools'
 
 const version: string = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
 
-export const guidance = `DSH 执行增强 ${version}。默认单会话，遵循用户和项目约定。只要方案就不执行。小事直办，多步先用原生清单列成果和验收。旧清单不授权。同因两次换方法。交付前三遍校对。先用最新要求核对成果，再用证据核实结论，最后检查答复是否如实。改后复验，达标即停，受阻说明。`
+const review = '交付前三遍校对。先用最新要求核对成果，再用证据核实结论，最后检查答复是否如实。'
+export const planningGuidance = `DSH 执行增强 ${version}。按宿主规划模式只准备方案，说明范围、风险和验收方法，等待批准。${review}`
+export const guidance = `DSH 执行增强 ${version}。默认单会话，遵循用户和项目约定。只要方案就不执行。小事直办，多步先用原生清单列成果和验收。旧清单不授权。同因两次换方法。${review}改后复验，达标即停，受阻说明。`
 
 function loadSkill(name: string): SkillRegistration {
   const path = fileURLToPath(new URL(`../skills/${name}/SKILL.md`, import.meta.url))
